@@ -3,18 +3,25 @@
 //! Talking to the server directly lets one connection copy many files, instead of
 //! starting an `adb pull` process for each one.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_CHUNK: usize = 64 * 1024;
 /// How long a stoppable read waits before checking the stop flag again.
 const STOP_SLICE: Duration = Duration::from_millis(200);
+/// How long `adb start-server` may take before it is ended.
+const START_SERVER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum bytes kept from a child process's stdout or stderr; the rest is still drained.
+const MAX_ADB_OUTPUT: usize = 64 * 1024;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How long a sync connection may stay silent before it is treated as lost.
 const DEFAULT_QUIET_LIMIT: Duration = Duration::from_secs(60);
 /// How long a listing or other shell command may stay silent before it is treated as lost.
@@ -507,40 +514,177 @@ pub fn quote(path: &[u8]) -> Vec<u8> {
     quoted
 }
 
-/// Looks for adb beside this program, then in Android Studio's usual folders, then on the PATH.
-pub fn find_adb() -> PathBuf {
-    let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+pub(crate) fn adb_name() -> &'static str {
+    if cfg!(windows) {
+        "adb.exe"
+    } else {
+        "adb"
+    }
+}
+
+/// Builds the ordered list of candidate adb paths from explicit inputs so callers do not
+/// have to mutate environment variables in tests. Relative and empty PATH entries are skipped.
+pub(crate) fn adb_candidates(
+    exe_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let name = adb_name();
     let mut places = Vec::new();
-    if let Some(folder) = std::env::current_exe()
-        .ok()
-        .as_deref()
-        .and_then(Path::parent)
-    {
+    if let Some(folder) = exe_dir {
         places.push(folder.join(name));
         places.push(folder.join("platform-tools").join(name));
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        places.push(
-            Path::new(&local)
-                .join("Android/Sdk/platform-tools")
-                .join(name),
-        );
+    if let Some(local) = local_app_data {
+        places.push(local.join("Android/Sdk/platform-tools").join(name));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        places.push(
-            Path::new(&home)
-                .join("Library/Android/sdk/platform-tools")
-                .join(name),
-        );
+    if let Some(home) = home {
+        places.push(home.join("Library/Android/sdk/platform-tools").join(name));
+    }
+    if let Some(data) = data_dir {
+        places.push(data.join("platform-tools").join(name));
+    }
+    if let Some(path_env) = path_env {
+        for dir in std::env::split_paths(path_env) {
+            if !dir.as_os_str().is_empty() && dir.is_absolute() {
+                places.push(dir.join(name));
+            }
+        }
     }
     places
-        .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Looks for adb beside this program, then in Android Studio's usual folders, then on the PATH.
+pub fn find_adb() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    adb_candidates(
+        exe.as_deref().and_then(Path::parent),
+        local.as_deref(),
+        home.as_deref(),
+        None,
+        None,
+    )
+    .into_iter()
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| PathBuf::from(adb_name()))
+}
+
+pub(crate) struct AdbOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Builds a command for running adb with no stdin handle and no Windows console window.
+pub(crate) fn adb_command(adb: &Path) -> Command {
+    let mut cmd = Command::new(adb);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Runs adb with a wall-clock timeout, draining stdout and stderr on background threads so the
+/// child can never block on a full pipe and a daemon inheriting the pipes cannot hang the caller.
+pub(crate) fn run_adb(
+    adb: &Path,
+    args: &[&str],
+    timeout: Duration,
+    wait_for_stdout: bool,
+) -> io::Result<AdbOutput> {
+    let mut child = adb_command(adb)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout_buf, stdout_eof) = match child.stdout.take() {
+        Some(pipe) => drain_pipe(pipe, MAX_ADB_OUTPUT),
+        None => (Arc::new(Mutex::new(Vec::new())), closed_receiver()),
+    };
+    let (stderr_buf, stderr_eof) = match child.stderr.take() {
+        Some(pipe) => drain_pipe(pipe, MAX_ADB_OUTPUT),
+        None => (Arc::new(Mutex::new(Vec::new())), closed_receiver()),
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the phone connection tool stopped responding",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    // Give the reader thread a brief moment for final bytes without waiting on inherited pipes.
+    if wait_for_stdout {
+        let _ = stdout_eof.recv_timeout(Duration::from_millis(200));
+    }
+    if !status.success() {
+        let _ = stderr_eof.recv_timeout(Duration::from_millis(100));
+    }
+    let stdout = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok(AdbOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn closed_receiver() -> mpsc::Receiver<()> {
+    let (_tx, rx) = mpsc::channel();
+    rx
+}
+
+fn drain_pipe(
+    mut pipe: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let saved_bg = Arc::clone(&saved);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut out = saved_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = max_bytes.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(());
+    });
+    (saved, rx)
 }
 
 pub fn start_server(adb: &Path) -> io::Result<()> {
-    let output = Command::new(adb).arg("start-server").output()?;
+    let output = run_adb(adb, &["start-server"], START_SERVER_TIMEOUT, false)?;
     if output.status.success() {
         Ok(())
     } else {

@@ -1648,4 +1648,38 @@ mod tests {
         let info = read_info(dir.path()).unwrap().unwrap();
         assert_eq!(info.backups[0].problems, 0);
     }
+
+    #[test]
+    fn keep_stops_before_moving_when_flag_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = Server::new("127.0.0.1:1".parse().unwrap()).with_stop(stop.clone());
+        let mut job = Job::open(&server, "FAKE", dir.path()).unwrap();
+        let file = PhoneFile {
+            path: b"/storage/emulated/0/note.txt".to_vec(),
+            size: 3,
+            modified: 1_700_000_001,
+            kind: Kind::Documents,
+            relative: "Internal storage/note.txt".into(),
+        };
+
+        let part = dir.path().join("Unfinished/moota-0.part");
+        fs::write(&part, b"one").unwrap();
+        job.owned_parts.insert(part.clone());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let err = job
+            .keep(&Pending {
+                file: &file,
+                part: part.clone(),
+                sha256: "a".repeat(64),
+                size: 3,
+                accounted: 3,
+            })
+            .unwrap_err();
+        assert!(matches!(err.downcast_ref::<Error>(), Some(Error::Stopped)));
+        assert!(part.exists());
+        assert!(!dir.path().join("Files/Internal storage/note.txt").exists());
+        assert!(read_catalog(&dir.path().join(CATALOG)).unwrap().is_empty());
+    }
 }

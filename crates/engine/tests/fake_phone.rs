@@ -53,6 +53,7 @@ struct Faults {
     cut_find_root: HashSet<Vec<u8>>,
     silent_find_root: HashSet<Vec<u8>>,
     checksum_delay: Option<Duration>,
+    stop_after_checksum: Option<Arc<AtomicBool>>,
     find_status: HashMap<Vec<u8>, FindOverride>,
     transport_fail_after: Option<usize>,
 }
@@ -228,6 +229,10 @@ impl FakePhone {
             .checksum_delay_release
             .store(delay.is_none(), Ordering::SeqCst);
         faults.checksum_delay = delay;
+    }
+
+    fn set_stop_after_checksum(&self, flag: Option<Arc<AtomicBool>>) {
+        self.shared.faults.lock().expect("lock").stop_after_checksum = flag;
     }
 
     fn set_find_status(&self, root: &[u8], status: u8, stderr: &[u8]) {
@@ -518,8 +523,8 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
         let root = extract_find_root(command);
         (faults.aliases.clone(), root)
     };
-    let (cut_find, silent_find, checksum_delay, override_status) = {
-        let faults = shared.faults.lock().expect("lock");
+    let (cut_find, silent_find, checksum_delay, stop_after_checksum, override_status) = {
+        let mut faults = shared.faults.lock().expect("lock");
         let (cut, silent, ov) = match find_root.as_deref() {
             Some(root) => (
                 faults.cut_find_root.contains(root),
@@ -528,12 +533,12 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
             ),
             None => (false, false, None),
         };
-        let delay = if is_checksum_command(command) {
-            faults.checksum_delay
+        let (delay, stop_after) = if is_checksum_command(command) {
+            (faults.checksum_delay, faults.stop_after_checksum.take())
         } else {
-            None
+            (None, None)
         };
-        (cut, silent, delay, ov)
+        (cut, silent, delay, stop_after, ov)
     };
 
     if silent_find {
@@ -582,7 +587,11 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
         send_shell_packet(stream, 2, &final_stderr)?;
     }
     send_shell_packet(stream, 3, &[status])?;
-    stream.flush()
+    stream.flush()?;
+    if let Some(flag) = stop_after_checksum {
+        flag.store(true, Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 fn handle_sync(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
@@ -2881,4 +2890,228 @@ fn zi_backup_record_counts_problems_and_cleans_only_our_json_temps() {
         );
     }
     assert_eq!(fs::read(dir_match.join("inside.txt")).unwrap(), b"keep dir");
+}
+
+fn run_with_guard<T: Send + 'static>(
+    limit: Duration,
+    stop: Arc<AtomicBool>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(value) => {
+            let _ = handle.join();
+            value
+        }
+        Err(_) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            panic!("operation did not finish within {limit:?}");
+        }
+    }
+}
+
+#[test]
+fn zj_silent_phone_times_out_as_lost_even_with_unset_stop_flag() {
+    let guard = Duration::from_secs(3);
+
+    // Stalled transfer.
+    let phone = FakePhone::start();
+    let big = pattern_bytes(200_000);
+    phone.put(b"/storage/emulated/0/big.bin", &big, 1_700_000_001);
+    phone.set_stall_halfway(Some(b"/storage/emulated/0/big.bin"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = phone
+        .server()
+        .with_quiet_limit(Duration::from_millis(250))
+        .with_stop(Arc::clone(&stop));
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let dest = TempDir::new().unwrap();
+    let dest_path = dest.path().to_path_buf();
+    let started = Instant::now();
+    let err = run_with_guard(guard, stop, move || {
+        backup::run(
+            &server,
+            &test_phone(),
+            &scan,
+            &Kind::ALL,
+            &dest_path,
+            &mut |_| {},
+        )
+        .unwrap_err()
+    });
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let lost = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<adb::Error>())
+        .expect("adb::Error");
+    assert!(matches!(lost, adb::Error::Lost(_)), "got {lost:?}");
+    assert!(lost.to_string().contains("stopped responding"));
+    phone.set_stall_halfway(None);
+
+    // Silent listing.
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/a.txt", b"alpha", 1_700_000_001);
+    phone.set_silent_find(INTERNAL_ROOT, true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = phone
+        .server()
+        .with_command_quiet_limit(Duration::from_millis(250))
+        .with_stop(Arc::clone(&stop));
+    let started = Instant::now();
+    let err = run_with_guard(guard, stop, move || {
+        backup::scan(&server, SERIAL).unwrap_err()
+    });
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let lost = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<adb::Error>())
+        .expect("adb::Error");
+    assert!(matches!(lost, adb::Error::Lost(_)), "got {lost:?}");
+    assert!(lost.to_string().contains("stopped responding"));
+    phone.set_silent_find(INTERNAL_ROOT, false);
+
+    // Silent checksum.
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/small.txt", b"small", 1_700_000_001);
+    phone.set_checksum_delay(Some(Duration::from_secs(5)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = phone
+        .server()
+        .with_command_quiet_limit(Duration::from_millis(250))
+        .with_stop(Arc::clone(&stop));
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let dest = TempDir::new().unwrap();
+    let dest_path = dest.path().to_path_buf();
+    let started = Instant::now();
+    let err = run_with_guard(guard, stop, move || {
+        backup::run(
+            &server,
+            &test_phone(),
+            &scan,
+            &Kind::ALL,
+            &dest_path,
+            &mut |_| {},
+        )
+        .unwrap_err()
+    });
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let lost = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<adb::Error>())
+        .expect("adb::Error");
+    assert!(matches!(lost, adb::Error::Lost(_)), "got {lost:?}");
+    assert!(lost.to_string().contains("stopped responding"));
+    phone.set_checksum_delay(None);
+}
+
+#[test]
+fn zk_backup_record_counts_refused_folders_and_skipped_storages() {
+    // Refused folder.
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/ok.txt", b"ok", 1_700_000_001);
+    phone.set_find_status(
+        INTERNAL_ROOT,
+        1,
+        b"find: /storage/emulated/0/Android/data: Permission denied\n",
+    );
+    let dest1 = TempDir::new().unwrap();
+    let scan1 = backup::scan(&phone.server(), phone.serial()).unwrap();
+    assert_eq!(scan1.refused.len(), 1);
+    let report1 = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan1,
+        &Kind::ALL,
+        dest1.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report1.finished);
+    assert_eq!(report1.refused.len(), 1);
+    let info1 = backup::read_info(dest1.path())
+        .unwrap()
+        .expect("moota.json");
+    assert_eq!(info1.backups[0].problems, 1);
+
+    // Skipped storage.
+    let phone2 = FakePhone::start();
+    phone2.add_sd_card("BADCARD");
+    phone2.put(b"/storage/emulated/0/ok.txt", b"ok", 1_700_000_001);
+    phone2.put(b"/storage/BADCARD/x.txt", b"x", 1_700_000_002);
+    phone2.set_find_status(b"/storage/BADCARD", 137, b"Killed\n");
+    let dest2 = TempDir::new().unwrap();
+    let scan2 = backup::scan(&phone2.server(), phone2.serial()).unwrap();
+    assert_eq!(scan2.skipped.len(), 1);
+    let report2 = backup::run(
+        &phone2.server(),
+        &test_phone(),
+        &scan2,
+        &Kind::ALL,
+        dest2.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report2.finished);
+    assert_eq!(report2.skipped.len(), 1);
+    let info2 = backup::read_info(dest2.path())
+        .unwrap()
+        .expect("moota.json");
+    assert_eq!(info2.backups[0].problems, 1);
+}
+
+#[test]
+fn zl_stop_after_checksum_keeps_nothing_from_that_batch() {
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/a.jpg", b"photo-a", 1_700_000_001);
+    phone.put(b"/storage/emulated/0/b.jpg", b"photo-b", 1_700_000_002);
+
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    phone.set_stop_after_checksum(Some(Arc::clone(&stop)));
+    let server = phone.server().with_stop(stop);
+
+    let err = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err.downcast_ref::<adb::Error>(), Some(adb::Error::Stopped)),
+        "got {err:#}"
+    );
+    assert_no_part_files(dest.path());
+    assert!(!dest.path().join("Files/Internal storage/a.jpg").exists());
+    assert!(!dest.path().join("Files/Internal storage/b.jpg").exists());
+    assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
+    let info1 = backup::read_info(dest.path()).unwrap().expect("moota.json");
+    assert!(!info1.backups[0].finished);
+
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(report.copied, 2);
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/a.jpg")).unwrap(),
+        b"photo-a"
+    );
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/b.jpg")).unwrap(),
+        b"photo-b"
+    );
 }
