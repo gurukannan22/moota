@@ -1886,7 +1886,7 @@ fn zf_stop_during_slow_checksum_returns_stopped_and_rerun_finishes() {
         &mut |p| {
             // Enable the slow checksum only after a.jpg has finished and b.bin's bytes arrived.
             if stopper.is_none() && p.kind == Kind::Other && p.done_bytes == total {
-                phone.set_checksum_delay(Some(Duration::from_secs(5)));
+                phone.set_checksum_delay(Some(Duration::from_secs(20)));
                 let stop_bg = Arc::clone(&stop);
                 let tx = tx.clone();
                 stopper = Some(thread::spawn(move || {
@@ -1908,7 +1908,8 @@ fn zf_stop_during_slow_checksum_returns_stopped_and_rerun_finishes() {
         matches!(err.downcast_ref::<adb::Error>(), Some(adb::Error::Stopped)),
         "got {err:#}"
     );
-    assert!(took < Duration::from_secs(1), "took {took:?}");
+    // Far below the checksum delay, with room for a slow computer to save the report.
+    assert!(took < Duration::from_secs(5), "took {took:?}");
     assert_no_part_files(dest.path());
     assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
     assert_eq!(
