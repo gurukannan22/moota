@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["app/src-tauri"]
-# The copy engine will be added as "crates/engine".
+members = ["app/src-tauri", "crates/engine"]
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

@@ -1,0 +1,21 @@
+[package]
+name = "moota-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Copies every file an Android phone will release to a laptop, and checks each copy"
+publish = false
+
+[[bin]]
+name = "moota-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fs4 = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

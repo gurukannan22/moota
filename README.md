@@ -1,10 +1,11 @@
 # Moota
 
-A private desktop app that copies everything from an Android phone to a laptop over USB. This repository currently contains the starter Tauri shell and release workflow; the copy engine will be added separately under `crates/engine`.
+A private desktop app that copies everything from an Android phone to a laptop over USB. This repository contains the starter Tauri shell, the release workflow and the copy engine. The app does not use the engine yet.
 
 ## Folder layout
 
-- `Cargo.toml` — Cargo workspace root (the copy engine will be added as `crates/engine`)
+- `Cargo.toml` — Cargo workspace root
+- `crates/engine/` — copy engine: the `moota_engine` library and the `moota-cli` command
 - `app/` — Tauri 2 + React + TypeScript desktop app (`src/` frontend, `src-tauri/` Rust shell)
 - `.github/workflows/release.yml` — GitHub Actions build and draft release workflow
 
