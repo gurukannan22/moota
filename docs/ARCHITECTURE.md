@@ -1,0 +1,142 @@
+# How Moota is built
+
+Moota copies everything an Android phone will release to a Windows or Mac computer, checks each
+copy, names what it could not copy, and can put the backup on another phone.
+
+## Parts
+
+| Part | Job |
+| --- | --- |
+| `crates/engine` | Talks to phones, copies, checks, restores, reads backups. No interface code |
+| `crates/engine` binary `moota-cli` | The same work from a terminal, for testing |
+| `app/src-tauri` | Tauri commands and events over the engine; one job at a time |
+| `app/src` | React screens |
+
+## Engine modules
+
+| Module | Holds |
+| --- | --- |
+| `adb` | Client for the adb server: devices, shell, receive, send |
+| `tools` | Finds adb, or downloads it from Google after the user agrees |
+| `names` | Phone paths to names Windows and Mac accept |
+| `backup` | Scan, copy, check, catalog, older versions |
+| `kinds` | Sorts a file into photos, videos, music, documents, chats or other |
+| `content` | Runs `content query` and parses its output |
+| `personal` | Messages, contacts, call history, calendar: read, save, export |
+| `apps` | Lists installed apps, copies installers, names apps whose data is locked |
+| `library` | Opens a backup without a phone: list, search, preview |
+| `restore` | Puts chosen things on a phone, adding only |
+| `whatsapp` | Opens an encrypted chat backup with the user's key and exports it |
+| `duplicates` | Finds equal files in a backup and removes chosen copies |
+| `iphone` | Opens iPhone backups made by Apple's software |
+
+### adb
+
+adb is not inside the installer, because the
+[Android SDK terms](https://developer.android.com/studio/terms) do not allow redistributing the
+SDK. `tools` looks for an existing adb first. If there is none, the app asks, then downloads
+platform-tools from `https://dl.google.com/android/repository/` into the app's data folder. It
+checks the download is a complete zip, unpacks only into that folder (rejecting `..` and absolute
+paths), and runs `adb version` before using it.
+
+### Backup folder
+
+```
+<folder>/
+  moota.json             format version, phone model and serial, times of each backup
+  catalog.jsonl          one line per checked file; the last line for a path wins
+  last-report.json
+  Files/                 ordinary files, in the phone's own folders
+  Apps/<package>/        installer files and app.json
+  Personal/              messages.jsonl, contacts.vcf, calls.jsonl, calendar.ics, attachments/
+  Exports/               readable copies the user asked for
+  Older versions/<time>/
+  Unfinished/            safe to delete
+```
+
+### Messages, contacts, calls and calendar
+
+The phone's shell can read these through `content query`, so reading needs no app on the phone.
+The output quotes nothing: values may hold line breaks and text such as `, date=`. Always ask for
+named columns with `--projection`, put the one free-text column last, and accept a new row only
+when its number follows the last one. When several free-text columns are needed, query them
+separately, each with `_id`. `No result found.` means empty. `Error while accessing provider`
+means refused: report it, never treat it as empty.
+
+Picture messages: list `content://mms/part`, read each part with `content read --uri`.
+
+### Restore
+
+| Kind | How |
+| --- | --- |
+| Files | Send to the same place. An equal file is skipped. If a different file is there, add ours as `name (from backup)`. Checksum after sending |
+| Apps | Install only when missing, all split installers in one session |
+| Contacts, calendar | Send the `.vcf` or `.ics`, then open it so the user confirms on the phone |
+| Messages, call history | Needs a small phone app that Android will accept as the messages app. Later step; until then the screen says so |
+| WhatsApp | Put the encrypted backup and media in WhatsApp's folder before it is set up; the user finishes in WhatsApp. If WhatsApp already has a backup there, stop and say so |
+
+### WhatsApp
+
+The user's 64-digit key opens `msgstore.db.crypt15`. Keep the key in memory only. Write exports as
+one HTML file per chat with links to media in the backup, escaping every value from the database.
+PDF is made by printing that page. WhatsApp changes its format, so an unknown table or column must
+give a clear message, not wrong or missing messages. The format reference is the MIT-licensed
+[WhatsApp Chat Exporter](https://github.com/KnugiHK/Whatsapp-Chat-Exporter); keep its notice if
+any code is derived from it.
+
+### iPhone
+
+First, open existing backups made by Finder, iTunes or the Apple Devices app, encrypted or not, and
+save photos, contacts, messages, calls and notes. Live iPhone backup is a separate step: its library
+is young and needs a real iPhone to prove. Do not show it in the app until it has been.
+
+## Between screens and engine
+
+All calls live in `app/src/api.ts`, with types that match the Rust ones. Commands return
+`Result<T, AppError>`, where `AppError` is `{ code, message }`: `code` picks the screen,
+`message` is ready to show.
+
+| Command | Returns |
+| --- | --- |
+| `phone_status` | `noTool`, `noPhone`, `unauthorized`, `offline`, `several` or `ready` with the phone |
+| `download_tool` | Done, with progress events |
+| `scan_phone(serial)` | Kinds with counts and sizes, free space, refused folders |
+| `start_backup(serial, folder, kinds)` | Report |
+| `stop_job` | Stops safely; the next run carries on |
+| `list_backups`, `open_backup(folder)` | Backups found, and one backup's contents |
+| `browse(folder, kind, search, page)` | One page of items |
+| `restore(serial, folder, kinds)` | Report |
+| `export_chats(folder, key)` | Where the export is |
+| `find_duplicates(folder)`, `remove_duplicates(folder, ids)` | Groups; space freed |
+| `open_iphone_backup(folder, password)` | Contents |
+
+Long jobs send a `progress` event at most ten times a second:
+`{ kind, doneFiles, totalFiles, doneBytes, totalBytes, secondsLeft }`. Only one job runs at a time.
+Closing the window during a job asks first, then stops it safely.
+
+## Screens
+
+White window, one picture, a few tiles, one main button. Moota the elephant runs along the cable
+from phone to laptop, in the outfit for the kind of file being copied (`assets/mascot`).
+
+1. **Connect**: waits for a phone and moves on by itself; steps for turning on USB debugging.
+2. **Ready**: what was found, by kind, all selected; where it will be saved; Back up everything.
+3. **Copying**: what is being copied, percentage, time left; Pause. Cable out: the unplugged mascot
+   and "Plug it back in and it carries on", then it does.
+4. **Finished**: how much was copied and checked; anything that failed or was refused; apps whose
+   data Android keeps locked, with steps. Never says a phone is safe to erase while any is listed.
+5. **Restore**: pick a backup and a phone, choose what to put back.
+6. **Backups**: open one, search, preview, export chats, find duplicates.
+
+Every screen works by keyboard and screen reader, in light and dark, at 720 by 520, and stops its
+motion under Reduce Motion.
+
+## Order of work
+
+1. Backup in the app: `tools`, `kinds`, screens 1 to 4.
+2. `content`, `personal`, `apps`.
+3. `library`, `restore`, screens 5 and 6.
+4. `whatsapp`, `duplicates`.
+5. `iphone`: existing backups.
+6. Phone app for restoring messages and call history.
+7. Live iPhone backup, once an iPhone is available to test.

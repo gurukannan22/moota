@@ -1,0 +1,53 @@
+/* Moota brand tokens, generated from the brand kit. Use these names; add no other colours. */
+@font-face { font-family: "Baloo Thambi 2"; src: url("./assets/fonts/BalooThambi2.woff2") format("woff2"); font-weight: 400 800; }
+@font-face { font-family: "Figtree"; src: url("./assets/fonts/Figtree.woff2") format("woff2"); font-weight: 300 900; }
+
+:root {
+  color-scheme: light dark;
+  --ground: #ffffff;
+  --surface: #f5f8f8;
+  --track: #dde4e6;
+  --ink: #20303a;
+  --muted: #55656e;
+  --teal: #12686b;
+  --on-teal: #ffffff;
+  --teal-tint: #cfe5e4;
+  --marigold: #f2ae49;
+  --marigold-deep: #d98a2b;
+  --elephant: #8fb6d9;
+  --elephant-deep: #6891b8;
+  --coral: #e8604c;
+  --alert: #b93e2c;
+  --font-display: "Baloo Thambi 2", "Arial Rounded MT Bold", sans-serif;
+  --font-text: Figtree, system-ui, sans-serif;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --radius-sm: 8px;
+  --radius-md: 16px;
+  --radius-lg: 28px;
+  --radius-pill: 26px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #0f1e22;
+    --surface: #182b30;
+    --track: #2a4147;
+    --ink: #eaf2f2;
+    --muted: #a4b5ba;
+    --teal: #5fbdbe;
+    --on-teal: #0b2326;
+    --teal-tint: #1f4346;
+    --marigold: #f2ae49;
+    --marigold-deep: #d98a2b;
+    --elephant: #8fb6d9;
+    --elephant-deep: #6891b8;
+    --coral: #e8604c;
+    --alert: #ff9d8c;
+  }
+}
