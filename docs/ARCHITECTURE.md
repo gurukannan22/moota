@@ -57,12 +57,15 @@ paths), and runs `adb version` before using it.
 
 ### Messages, contacts, calls and calendar
 
-The phone's shell can read these through `content query`, so reading needs no app on the phone.
-The output quotes nothing: values may hold line breaks and text such as `, date=`. Always ask for
-named columns with `--projection`, put the one free-text column last, and accept a new row only
-when its number follows the last one. When several free-text columns are needed, query them
-separately, each with `_id`. `No result found.` means empty. `Error while accessing provider`
-means refused: report it, never treat it as empty.
+The phone's shell can read these through `content query`, always with `--user 0` so work-profile
+data is not mixed in, so reading needs no app on the phone.
+The output quotes nothing: values may hold line breaks, `, date=`, or forged `Row:` lines. First
+query `_id` alone and pin later queries to `_id<=M`. Read number columns together and each text
+column separately with `_id`, scanning in one pass for exact row starts; any row whose start (or
+next row's start) occurs more than once is re-read alone with `--where '_id=<id>'`. Disambiguate
+text `"NULL"` from SQL `NULL` with `IS NULL`, then re-check the ids (retrying up to three times if
+the list changed). `No result found.` means empty. `Error while accessing provider` means refused:
+report it, never treat it as empty.
 
 Picture messages: list `content://mms/part`, read each part with `content read --uri`.
 
