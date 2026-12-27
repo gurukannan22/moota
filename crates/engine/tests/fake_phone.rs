@@ -2372,3 +2372,108 @@ fn zl_stop_after_checksum_keeps_nothing_from_that_batch() {
         b"photo-b"
     );
 }
+
+#[test]
+fn zm_scan_handles_many_files_under_argument_limit() {
+    let phone = FakePhone::start();
+    phone.set_argument_limit(Some(131_072));
+
+    let awkward: &[&[u8]] = &[
+        b"/storage/emulated/0/line1\nline2.txt",
+        b"/storage/emulated/0/fake\n/1/2/x",
+        b"/storage/emulated/0/it's \"quoted\".txt",
+        b"/storage/emulated/0/with space.txt",
+        b"/storage/emulated/0/-dash.txt",
+    ];
+    let mut expected: HashMap<Vec<u8>, (u64, i64)> = HashMap::new();
+    for (i, &path) in awkward.iter().enumerate() {
+        let data = vec![b'a'; i + 1];
+        let modified = 1_700_000_000 + i as u64;
+        phone.put(path, &data, modified);
+        expected.insert(path.to_vec(), (data.len() as u64, modified as i64));
+    }
+    for i in 0..(5_000 - awkward.len()) {
+        let path = format!("/storage/emulated/0/d{:02}/file_{i:04}.txt", i / 100).into_bytes();
+        let data = vec![b'f'; (i % 7) + 1];
+        let modified = 1_700_100_000 + i as u64;
+        phone.put(&path, &data, modified);
+        expected.insert(path, (data.len() as u64, modified as i64));
+    }
+
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    assert!(scan.refused.is_empty());
+    assert!(scan.skipped.is_empty());
+    let mut seen: HashMap<Vec<u8>, (u64, i64)> = HashMap::new();
+    for file in scan.files {
+        assert!(
+            seen.insert(file.path, (file.size, file.modified)).is_none(),
+            "duplicate file in scan"
+        );
+    }
+    assert_eq!(seen, expected);
+
+    let mut old_cmd = b"find ".to_vec();
+    old_cmd.extend(adb::quote(INTERNAL_ROOT));
+    old_cmd.extend(b" -type f -exec stat -c '//%s/%Y/%n' {} +");
+    let old_out = phone
+        .server()
+        .shell(phone.serial(), &old_cmd, Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(old_out.status, 126);
+    assert!(old_out.stdout.is_empty());
+    assert_eq!(old_out.stderr, b"find: exec stat: Argument list too long\n");
+}
+
+#[test]
+fn zn_scan_errors_when_find_or_xargs_fails_after_output() {
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/a.txt", b"alpha", 1_700_000_001);
+    phone.set_find_status(INTERNAL_ROOT, 137, b"Killed\n");
+    let err = backup::scan(&phone.server(), phone.serial()).unwrap_err();
+    assert!(format!("{err:#}").contains("137"), "err was: {err:#}");
+
+    let phone2 = FakePhone::start();
+    phone2.add_sd_card("CARD1");
+    for i in 0..2_000 {
+        let internal_path =
+            format!("/storage/emulated/0/dir/file_{i:04}_padding_padding.txt").into_bytes();
+        phone2.put(&internal_path, b"in", 1_700_000_000 + i as u64);
+        let card_path = format!("/storage/CARD1/dir/file_{i:04}_padding_padding.txt").into_bytes();
+        phone2.put(&card_path, b"sd", 1_700_100_000 + i as u64);
+    }
+    phone2.set_batch_failure(INTERNAL_ROOT, 1, b"xargs: stat terminated\n");
+    let err = backup::scan(&phone2.server(), phone2.serial()).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("125"), "err was: {msg}");
+
+    let phone3 = FakePhone::start();
+    phone3.add_sd_card("CARD1");
+    phone3.put(b"/storage/emulated/0/keep.txt", b"in", 1_700_000_001);
+    for i in 0..2_000 {
+        let card_path = format!("/storage/CARD1/dir/file_{i:04}_padding_padding.txt").into_bytes();
+        phone3.put(&card_path, b"sd", 1_700_100_000 + i as u64);
+    }
+    phone3.set_batch_failure(b"/storage/CARD1", 1, b"xargs: stat terminated\n");
+    let scan = backup::scan(&phone3.server(), phone3.serial()).unwrap();
+    assert_eq!(scan.files.len(), 1);
+    assert_eq!(scan.files[0].path, b"/storage/emulated/0/keep.txt");
+    assert_eq!(scan.skipped.len(), 1);
+    assert!(
+        scan.skipped[0].contains("CARD1") && scan.skipped[0].contains("125"),
+        "skipped was: {:?}",
+        scan.skipped
+    );
+}
+
+#[test]
+fn zo_scan_keeps_listing_and_refused_complaint_on_find_status_one() {
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/ok.txt", b"ok", 1_700_000_001);
+    let complaint = "find: /storage/emulated/0/Android/data: Permission denied";
+    phone.set_find_status(INTERNAL_ROOT, 1, format!("{complaint}\n").as_bytes());
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    assert_eq!(scan.files.len(), 1);
+    assert_eq!(scan.files[0].path, b"/storage/emulated/0/ok.txt");
+    assert_eq!(scan.refused, vec![complaint.to_string()]);
+    assert!(scan.skipped.is_empty());
+}
