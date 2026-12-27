@@ -21,6 +21,7 @@ copy, names what it could not copy, and can put the backup on another phone.
 | `tools` | Finds adb, or downloads it from Google after the user agrees |
 | `names` | Phone paths to names Windows and Mac accept |
 | `backup` | Scan, copy, check, catalog, older versions |
+| `folder` | Shared backup-folder lock, atomic JSON writes, `Unfinished` parts, and `Older versions` moves |
 | `kinds` | Sorts a file into photos, videos, music, documents, chats or other |
 | `content` | Runs `content query` and parses its output |
 | `personal` | Messages, contacts, call history, calendar: read, save, export |
