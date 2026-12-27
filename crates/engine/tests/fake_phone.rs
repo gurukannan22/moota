@@ -1,7 +1,8 @@
-use fake_phone::{FakePhone, INTERNAL_ROOT, MAX_CHUNK};
+use fake_phone::{FakePhone, Value as PhoneValue, INTERNAL_ROOT, MAX_CHUNK};
 use moota_engine::adb;
 use moota_engine::backup;
 use moota_engine::kinds::{self, Kind};
+use moota_engine::personal::save::PersonalKind;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -18,6 +19,299 @@ use tempfile::TempDir;
 
 const SERIAL: &str = "FAKE1234";
 const RECONNECT: &str = "Reconnect the phone and run the same command to continue";
+const CONTACTS_URI: &str = "content://com.android.contacts/contacts";
+
+fn seed_empty_personal(phone: &FakePhone) {
+    for (uri, columns) in [
+        (
+            "content://sms",
+            &["date", "type", "thread_id", "read", "address", "body"][..],
+        ),
+        (
+            "content://mms",
+            &[
+                "date",
+                "msg_box",
+                "thread_id",
+                "read",
+                "m_type",
+                "sub_cs",
+                "sub",
+            ][..],
+        ),
+        (
+            "content://mms/part",
+            &["mid", "seq", "chset", "ct", "name", "cl", "text"][..],
+        ),
+        (
+            CONTACTS_URI,
+            &["starred", "photo_id", "photo_file_id", "display_name"][..],
+        ),
+        (
+            "content://com.android.contacts/data",
+            &[
+                "contact_id",
+                "raw_contact_id",
+                "name_raw_contact_id",
+                "is_primary",
+                "is_super_primary",
+                "mimetype",
+                "data1",
+                "data2",
+                "data3",
+                "data4",
+                "data5",
+                "data6",
+                "data7",
+                "data8",
+                "data9",
+                "data10",
+            ][..],
+        ),
+        (
+            "content://com.android.contacts/groups",
+            &["deleted", "title"][..],
+        ),
+        (
+            "content://call_log/calls",
+            &[
+                "date",
+                "duration",
+                "type",
+                "presentation",
+                "features",
+                "is_read",
+                "number",
+                "post_dial_digits",
+                "via_number",
+                "name",
+                "numberlabel",
+                "countryiso",
+                "geocoded_location",
+                "subscription_id",
+            ][..],
+        ),
+        (
+            "content://com.android.calendar/calendars",
+            &[
+                "deleted",
+                "calendar_displayName",
+                "account_name",
+                "account_type",
+                "calendar_timezone",
+            ][..],
+        ),
+        (
+            "content://com.android.calendar/events",
+            &[
+                "calendar_id",
+                "dtstart",
+                "dtend",
+                "allDay",
+                "eventStatus",
+                "availability",
+                "accessLevel",
+                "original_id",
+                "originalInstanceTime",
+                "originalAllDay",
+                "deleted",
+                "title",
+                "description",
+                "eventLocation",
+                "eventTimezone",
+                "eventEndTimezone",
+                "duration",
+                "rrule",
+                "rdate",
+                "exrule",
+                "exdate",
+                "organizer",
+                "uid2445",
+            ][..],
+        ),
+        (
+            "content://com.android.calendar/reminders",
+            &["event_id", "minutes", "method"][..],
+        ),
+        (
+            "content://com.android.calendar/attendees",
+            &[
+                "event_id",
+                "attendeeStatus",
+                "attendeeRelationship",
+                "attendeeType",
+                "attendeeName",
+                "attendeeEmail",
+            ][..],
+        ),
+    ] {
+        let mut row = vec![("_id", PhoneValue::Int(1))];
+        row.extend(columns.iter().map(|column| (*column, PhoneValue::Null)));
+        phone.put_row(uri, &row);
+        phone.remove_row(uri, 1);
+    }
+}
+
+#[test]
+fn backup_saves_all_personal_kinds_with_files() {
+    let phone = FakePhone::start();
+    seed_empty_personal(&phone);
+    phone.put(b"/storage/emulated/0/song.mp3", b"song", 1_700_000_001);
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        &PersonalKind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.copied, 1);
+    assert_eq!(report.personal.len(), 4);
+    assert!(report.personal.iter().all(|item| item.saved == Some(0)));
+    assert!(report.personal_left_out.is_empty());
+}
+
+#[test]
+fn a_refused_personal_kind_does_not_stop_files_or_other_kinds() {
+    let phone = FakePhone::start();
+    seed_empty_personal(&phone);
+    phone.put(b"/storage/emulated/0/song.mp3", b"song", 1_700_000_001);
+    phone.refuse_provider(CONTACTS_URI);
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        &PersonalKind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.copied, 1);
+    assert!(report
+        .personal
+        .iter()
+        .any(|item| { item.kind == PersonalKind::Contacts && item.refused.is_some() }));
+    assert!(report
+        .personal
+        .iter()
+        .filter(|item| item.kind != PersonalKind::Contacts)
+        .all(|item| item.saved == Some(0)));
+    let info: backup::BackupInfo =
+        serde_json::from_slice(&fs::read(dest.path().join("moota.json")).unwrap()).unwrap();
+    assert!(info.backups[0].problems > 0);
+}
+
+#[test]
+fn losing_phone_during_personal_data_can_resume_on_a_second_run() {
+    let phone = FakePhone::start();
+    seed_empty_personal(&phone);
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    phone.set_cut_query(CONTACTS_URI, true);
+    let lost = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &[],
+        &PersonalKind::ALL,
+        dest.path(),
+        &mut |_| {},
+    );
+    assert!(lost.is_err());
+    phone.set_cut_query(CONTACTS_URI, false);
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &[],
+        &PersonalKind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(report.personal.len(), 4);
+}
+
+#[test]
+fn stop_during_personal_data_keeps_completed_results_in_last_report() {
+    let phone = FakePhone::start();
+    seed_empty_personal(&phone);
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let server = phone.server().with_stop(stop);
+    let result = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &PersonalKind::ALL,
+        dest.path(),
+        &mut |progress| {
+            if progress
+                .personal
+                .as_ref()
+                .is_some_and(|p| p.kind == PersonalKind::Contacts)
+            {
+                stop_flag.store(true, Ordering::SeqCst);
+            }
+        },
+    );
+    assert!(result.is_err());
+    let report: backup::Report =
+        serde_json::from_slice(&fs::read(dest.path().join("last-report.json")).unwrap()).unwrap();
+    assert_eq!(report.personal.len(), 1);
+    assert_eq!(report.personal[0].kind, PersonalKind::Messages);
+    assert!(!report.finished);
+}
+
+#[test]
+fn backup_can_choose_only_personal_or_only_files() {
+    let phone = FakePhone::start();
+    seed_empty_personal(&phone);
+    phone.put(b"/storage/emulated/0/song.mp3", b"song", 1_700_000_001);
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+
+    let personal_dest = TempDir::new().unwrap();
+    let personal = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &[],
+        &[PersonalKind::Calls],
+        personal_dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(personal.copied, 0);
+    assert_eq!(personal.personal.len(), 1);
+    assert_eq!(personal.personal[0].kind, PersonalKind::Calls);
+    assert_eq!(personal.personal_left_out.len(), 3);
+
+    let files_dest = TempDir::new().unwrap();
+    let files = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &[Kind::Music],
+        &[],
+        files_dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(files.copied, 1);
+    assert!(files.personal.is_empty());
+    assert_eq!(files.personal_left_out, PersonalKind::ALL);
+}
 
 trait PhoneExt {
     fn server(&self) -> adb::Server;
@@ -179,6 +473,7 @@ fn a_full_copy_matches_bytes_and_dates() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -226,6 +521,7 @@ fn b_second_run_copies_nothing_and_sends_no_recv() {
         &test_phone(),
         &scan1,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -239,6 +535,7 @@ fn b_second_run_copies_nothing_and_sends_no_recv() {
         &test_phone(),
         &scan2,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -264,6 +561,7 @@ fn c_changed_file_keeps_all_older_versions() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -280,6 +578,7 @@ fn c_changed_file_keeps_all_older_versions() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -296,6 +595,7 @@ fn c_changed_file_keeps_all_older_versions() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -329,6 +629,7 @@ fn d_dropped_connection_leaves_no_half_file_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -346,6 +647,7 @@ fn d_dropped_connection_leaves_no_half_file_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -390,6 +692,7 @@ fn e_corrupted_transfers_are_retried_or_rejected() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -429,6 +732,7 @@ fn f_refused_file_is_reported_and_others_are_copied() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -493,6 +797,7 @@ fn g_awkward_and_case_only_names_each_get_their_own_copy() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -586,6 +891,7 @@ fn i_unreadable_sd_card_is_skipped_while_others_copy() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -634,6 +940,7 @@ fn j_transport_failure_after_refusal_ends_as_lost_connection() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -668,6 +975,7 @@ fn k_user_unfinished_folder_survives_untouched() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -758,6 +1066,7 @@ fn m_binary_exit_codes_for_skipped_card_and_ordinary_refused() {
     );
 
     let clean_phone = FakePhone::start();
+    seed_empty_personal(&clean_phone);
     clean_phone.put(b"/storage/emulated/0/ok.txt", b"ok", 1_700_000_001);
     let dest_clean = TempDir::new().unwrap();
     let clean_out = run_binary(
@@ -773,6 +1082,7 @@ fn m_binary_exit_codes_for_skipped_card_and_ordinary_refused() {
     assert!(String::from_utf8_lossy(&clean_out.stdout).contains("opened every folder"));
 
     let refused_phone = FakePhone::start();
+    seed_empty_personal(&refused_phone);
     refused_phone.put(b"/storage/emulated/0/ok.txt", b"ok", 1_700_000_001);
     refused_phone.set_find_status(
         INTERNAL_ROOT,
@@ -819,6 +1129,7 @@ fn n_sd_card_killed_mid_record_is_skipped_and_others_copy() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -865,6 +1176,7 @@ fn o_leftover_part_files_are_removed_without_touching_other_entries() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -900,6 +1212,7 @@ fn p_invalid_utf8_and_percent_text_paths_stay_distinct() {
         &test_phone(),
         &scan1,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -932,6 +1245,7 @@ fn p_invalid_utf8_and_percent_text_paths_stay_distinct() {
         &test_phone(),
         &scan2,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -957,6 +1271,7 @@ fn q_long_question_mark_names_are_shortened_and_kept_apart() {
         &test_phone(),
         &scan1,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -984,6 +1299,7 @@ fn q_long_question_mark_names_are_shortened_and_kept_apart() {
         &test_phone(),
         &scan2,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1011,6 +1327,7 @@ fn r_stalled_transfer_times_out_as_lost_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1033,6 +1350,7 @@ fn r_stalled_transfer_times_out_as_lost_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1093,6 +1411,7 @@ fn t_silent_checksum_times_out_as_lost_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1124,6 +1443,7 @@ fn t_silent_checksum_times_out_as_lost_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1154,6 +1474,7 @@ fn u_slow_checksum_for_big_file_gets_extra_time() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1190,6 +1511,7 @@ fn v_long_path_is_skipped_without_stopping_or_reconnecting() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1293,6 +1615,7 @@ fn w_exact_1024_byte_path_that_cannot_fit_locally_does_not_stop_backup() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1314,6 +1637,7 @@ fn w_exact_1024_byte_path_that_cannot_fit_locally_does_not_stop_backup() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1349,6 +1673,7 @@ fn x_choosing_kinds_copies_only_those_and_second_run_picks_up_rest() {
         &test_phone(),
         &scan,
         &[],
+        &[],
         &empty_dest,
         &mut |_| {},
     )
@@ -1362,6 +1687,7 @@ fn x_choosing_kinds_copies_only_those_and_second_run_picks_up_rest() {
         &test_phone(),
         &scan,
         &[Kind::Music, Kind::Photos],
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1409,6 +1735,7 @@ fn x_choosing_kinds_copies_only_those_and_second_run_picks_up_rest() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1446,6 +1773,7 @@ fn y_copies_in_kind_order() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1486,6 +1814,7 @@ fn z_progress_starts_at_existing_is_monotonic_and_ends_at_total() {
         &test_phone(),
         &scan1,
         &[Kind::Photos],
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1506,6 +1835,7 @@ fn z_progress_starts_at_existing_is_monotonic_and_ends_at_total() {
         &test_phone(),
         &scan2,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |p| events.push(p.clone()),
     )
@@ -1559,6 +1889,7 @@ fn za_another_phones_folder_is_refused_without_touching_it() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1574,6 +1905,7 @@ fn za_another_phones_folder_is_refused_without_touching_it() {
         &other_phone,
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1594,6 +1926,7 @@ fn za_another_phones_folder_is_refused_without_touching_it() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest2.path(),
         &mut |_| {},
     )
@@ -1634,6 +1967,7 @@ fn zb_newer_or_damaged_moota_json_is_refused_and_left_untouched() {
             &test_phone(),
             &scan,
             &Kind::ALL,
+            &[],
             dest.path(),
             &mut |_| {},
         )
@@ -1664,6 +1998,7 @@ fn zc_interrupted_run_records_unfinished_entry_and_next_run_adds_second() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1685,6 +2020,7 @@ fn zc_interrupted_run_records_unfinished_entry_and_next_run_adds_second() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1708,6 +2044,7 @@ fn zc_interrupted_run_records_unfinished_entry_and_next_run_adds_second() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1760,6 +2097,7 @@ fn zd_stop_during_listing_returns_stopped_quickly() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1795,6 +2133,7 @@ fn ze_stop_during_stalled_transfer_returns_stopped_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |p| {
             // Trigger after the stalled file's first half has arrived (second chunk of 200 KB).
@@ -1841,6 +2180,7 @@ fn ze_stop_during_stalled_transfer_returns_stopped_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1882,6 +2222,7 @@ fn zf_stop_during_slow_checksum_returns_stopped_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |p| {
             // Enable the slow checksum only after a.jpg has finished and b.bin's bytes arrived.
@@ -1927,6 +2268,7 @@ fn zf_stop_during_slow_checksum_returns_stopped_and_rerun_finishes() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -1955,6 +2297,7 @@ fn zg_stop_before_start_and_between_files() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest_before.path(),
         &mut |_| {},
     )
@@ -1975,6 +2318,7 @@ fn zg_stop_before_start_and_between_files() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |p| {
             if p.done_files == 1 {
@@ -2008,6 +2352,7 @@ fn zg_stop_before_start_and_between_files() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -2049,6 +2394,7 @@ fn zh_grown_early_file_never_exceeds_started_files_scanned_size() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |p| events.push(p.clone()),
     )
@@ -2125,6 +2471,7 @@ fn zi_backup_record_counts_problems_and_cleans_only_our_json_temps() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -2195,6 +2542,7 @@ fn zj_silent_phone_times_out_as_lost_even_with_unset_stop_flag() {
             &test_phone(),
             &scan,
             &Kind::ALL,
+            &[],
             &dest_path,
             &mut |_| {},
         )
@@ -2250,6 +2598,7 @@ fn zj_silent_phone_times_out_as_lost_even_with_unset_stop_flag() {
             &test_phone(),
             &scan,
             &Kind::ALL,
+            &[],
             &dest_path,
             &mut |_| {},
         )
@@ -2283,6 +2632,7 @@ fn zk_backup_record_counts_refused_folders_and_skipped_storages() {
         &test_phone(),
         &scan1,
         &Kind::ALL,
+        &[],
         dest1.path(),
         &mut |_| {},
     )
@@ -2308,6 +2658,7 @@ fn zk_backup_record_counts_refused_folders_and_skipped_storages() {
         &test_phone(),
         &scan2,
         &Kind::ALL,
+        &[],
         dest2.path(),
         &mut |_| {},
     )
@@ -2337,6 +2688,7 @@ fn zl_stop_after_checksum_keeps_nothing_from_that_batch() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )
@@ -2357,6 +2709,7 @@ fn zl_stop_after_checksum_keeps_nothing_from_that_batch() {
         &test_phone(),
         &scan,
         &Kind::ALL,
+        &[],
         dest.path(),
         &mut |_| {},
     )

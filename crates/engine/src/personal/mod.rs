@@ -4,6 +4,7 @@ pub mod contacts;
 pub mod ical;
 mod lines;
 pub mod messages;
+pub mod save;
 pub mod vcard;
 
 use crate::adb::{self, Error, Server};

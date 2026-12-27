@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use moota_engine::adb::{self, Device, Server};
 use moota_engine::backup::{self, human, Phone, Progress, Report};
 use moota_engine::kinds::Kind;
+use moota_engine::personal::save::PersonalKind;
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -109,9 +110,15 @@ fn run() -> Result<bool> {
                 serial: phone.serial.clone(),
                 model: phone.model.clone(),
             };
-            let result = backup::run(&server, &target, &scan, &Kind::ALL, &folder, &mut |p| {
-                meter.show(p)
-            });
+            let result = backup::run(
+                &server,
+                &target,
+                &scan,
+                &Kind::ALL,
+                &PersonalKind::ALL,
+                &folder,
+                &mut |p| meter.show(p),
+            );
             meter.end();
             let report = result.map_err(|e| {
                 let context = finish_context(&e);
@@ -119,7 +126,12 @@ fn run() -> Result<bool> {
             })?;
             print_report(&report);
             println!("Saved in {}", folder.display());
-            Ok(report.failed.is_empty() && report.skipped.is_empty())
+            Ok(report.failed.is_empty()
+                && report.skipped.is_empty()
+                && report
+                    .personal
+                    .iter()
+                    .all(|result| result.refused.is_none() && result.problems.is_empty()))
         }
     }
 }
@@ -181,6 +193,26 @@ fn print_report(report: &Report) {
     }
     print_skipped(&report.skipped);
     print_refused(&report.refused, !report.skipped.is_empty());
+    for kind in PersonalKind::ALL {
+        let label = match kind {
+            PersonalKind::Messages => "Messages",
+            PersonalKind::Contacts => "Contacts",
+            PersonalKind::Calls => "Calls",
+            PersonalKind::Calendar => "Calendar events",
+        };
+        if report.personal_left_out.contains(&kind) {
+            println!("{label}: left out (not chosen).");
+        } else if let Some(result) = report.personal.iter().find(|result| result.kind == kind) {
+            match result.saved {
+                Some(count) if result.problems.is_empty() => {
+                    println!("{label}: {count} saved; nothing left out.")
+                }
+                // Problems hold counts and reasons only, never what the items say.
+                Some(count) => println!("{label}: {count} saved. {}", result.problems.join(" ")),
+                None => println!("{label}: could not be read."),
+            }
+        }
+    }
 }
 
 fn print_skipped(skipped: &[String]) {

@@ -50,7 +50,8 @@ paths), and runs `adb version` before using it.
   last-report.json
   Files/                 ordinary files, in the phone's own folders
   Apps/<package>/        installer files and app.json
-  Personal/              messages.jsonl, contacts.vcf, calls.jsonl, calendar.ics, attachments/
+  Personal/              messages.jsonl, contacts.jsonl, contacts.vcf, calls.jsonl, calendar.json,
+                         calendar.ics, attachments.jsonl, attachments/
   Exports/               readable copies the user asked for
   Older versions/<time>/
   Unfinished/            safe to delete
@@ -100,6 +101,17 @@ left out of the `.ics`; repeating rules and addresses are strictly validated so 
 a new property. Time zone blocks (`VTIMEZONE`) are built from bundled IANA zone data via `jiff` so
 repeating events keep local clock times across daylight-saving changes on every platform.
 
+Saving `Personal/`: `personal::save` writes every list into `Unfinished/` first and moves it into
+`Personal/` only when complete, keeping replaced files in `Older versions/<time>/Personal/`.
+Alongside the portable `contacts.vcf` and `calendar.ics`, it writes `contacts.jsonl` and
+`calendar.json` (without problems) so later screens can open contacts and calendars without parsing
+vCard or iCalendar text. Attachments are named by the SHA-256 of their bytes plus an extension from
+a fixed content-type table (else `.bin`), so sender-chosen names or types never enter paths and
+identical pictures share one file. Copied attachments are recorded in the append-only
+`attachments.jsonl` index so unchanged attachments are not read from the phone again; paths read
+back from the index are validated before use and nothing inside `attachments/` is deleted. If the
+phone refuses a whole list, that kind is reported as refused and its previous files stay untouched.
+
 ### Restore
 
 | Kind | How |
@@ -140,7 +152,7 @@ from Rust only (no dialog permissions are granted to the web page).
 | `phone_status` | `noTool`, `noPhone`, `unauthorized`, `offline`, `several` or `ready` with the phone |
 | `download_tool` | Done, with `tool-progress` events `{ doneBytes, totalBytes }` |
 | `scan_phone(serial)` | `{ phone, kinds, files, bytes, refused, skipped }` |
-| `start_backup(serial, folder, kinds)` | Report plus `folder` |
+| `start_backup(serial, folder, kinds)` | Report plus `folder`; personal kinds are left out until the screens show them |
 | `stop_job` | Stops safely; the next run carries on |
 | `suggest_folder(serial, model)` | `Destination` under `<home>/Moota/<model>` without creating it |
 | `choose_folder` | Folder path from the system picker, or `null` when cancelled |
@@ -155,13 +167,21 @@ from Rust only (no dialog permissions are granted to the web page).
 | `open_iphone_backup(folder, password)` | Contents |
 
 Long jobs send a `progress` event at most ten times a second:
-`{ kind, doneFiles, totalFiles, doneBytes, totalBytes, secondsLeft }`. Tool downloads send
+`{ kind, doneFiles, totalFiles, doneBytes, totalBytes, secondsLeft, personal? }`. During personal
+data reads, `personal` names the list being read and may include counts for countable work such as
+attachments; it does not claim a total for provider reads. File progress keeps the existing fields
+and omits `personal`. Tool downloads send
 `tool-progress` events: `{ doneBytes, totalBytes }`. Only one job runs at a time. Closing the window
 or choosing Quit (Cmd+Q) during a job holds the close back, emits `close-asked`, and waits for
 `stop_and_close` to stop it safely. On macOS the Quit menu item is a custom item so it goes through
 the same check (the predefined Quit item calls terminate directly and bypasses `ExitRequested`);
 quitting from the Dock or logging out still ends the app at once, which is safe because a copy only
 counts after it is checked and moved into place.
+
+Personal kinds run first while the backup folder is locked. A refused personal kind does not stop
+file copying; losing the phone or stopping ends the run while preserving completed personal results
+in the report. `personalLeftOut` names personal kinds the caller did not choose. A backup record
+counts each failed file, refused or skipped storage, refused personal kind, and personal problem.
 
 ## Screens
 

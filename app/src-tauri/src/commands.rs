@@ -117,7 +117,9 @@ fn is_final_tool_progress(done_bytes: u64, total_bytes: Option<u64>) -> bool {
 }
 
 fn is_final_backup_progress(progress: &Progress) -> bool {
-    progress.done_bytes == progress.total_bytes && progress.done_files == progress.total_files
+    progress.personal.is_none()
+        && progress.done_bytes == progress.total_bytes
+        && progress.done_files == progress.total_files
 }
 
 fn validate_folder(folder: &str) -> Result<&Path, AppError> {
@@ -319,6 +321,8 @@ fn start_backup_using<A>(
         &phone,
         &scan,
         kinds,
+        // Nothing personal until the screens can show a list the phone refused.
+        &[],
         folder_path,
         &mut |progress| {
             if gate.should_send(Instant::now(), is_final_backup_progress(progress)) {
@@ -903,6 +907,7 @@ mod tests {
             done_bytes: 100,
             total_bytes: 100,
             seconds_left: None,
+            personal: None,
         };
         let done = Progress {
             done_files: 2,
@@ -1461,6 +1466,7 @@ mod tests {
             done_bytes: 50,
             total_bytes: 150,
             seconds_left: Some(4),
+            personal: None,
         })
         .unwrap();
         assert_eq!(
@@ -1487,6 +1493,8 @@ mod tests {
                 failed: vec![],
                 refused: vec![],
                 skipped: vec![],
+                personal: vec![],
+                personal_left_out: vec![],
             },
             folder: "dest".into(),
         })
@@ -1504,6 +1512,8 @@ mod tests {
                 "failed": [],
                 "refused": [],
                 "skipped": [],
+                "personal": [],
+                "personalLeftOut": [],
                 "folder": "dest"
             })
         );

@@ -4,6 +4,7 @@ use crate::adb::{quote, Error, Server, Sync, MAX_COMMAND, MAX_PATH};
 use crate::folder::{is_ascii_digits, put_in_place, write_json_atomic, FolderLock, Parts};
 use crate::kinds::{kind_of, Kind};
 use crate::names::{as_text, local_path, Taken};
+use crate::personal::save::{save_personal, PersonalKind, PersonalProgress, PersonalResult};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -153,6 +154,8 @@ pub struct Report {
     pub failed: Vec<Problem>,
     pub refused: Vec<String>,
     pub skipped: Vec<String>,
+    pub personal: Vec<PersonalResult>,
+    pub personal_left_out: Vec<PersonalKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +167,8 @@ pub struct Progress {
     pub done_bytes: u64,
     pub total_bytes: u64,
     pub seconds_left: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal: Option<PersonalProgress>,
 }
 
 struct ProgressTracker {
@@ -207,6 +212,7 @@ impl ProgressTracker {
                 self.done_bytes,
                 self.started.elapsed(),
             ),
+            personal: None,
         }
     }
 }
@@ -537,6 +543,7 @@ pub fn run(
     phone: &Phone,
     scan: &Scan,
     kinds: &[Kind],
+    personal: &[PersonalKind],
     folder: &Path,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report> {
@@ -545,7 +552,11 @@ pub fn run(
         .into_iter()
         .filter(|k| kinds.contains(k))
         .collect();
-    if chosen.is_empty() {
+    let chosen_personal: Vec<PersonalKind> = PersonalKind::ALL
+        .into_iter()
+        .filter(|kind| personal.contains(kind))
+        .collect();
+    if chosen.is_empty() && chosen_personal.is_empty() {
         bail!("choose at least one kind of file to back up");
     }
     // Check before creating the folder or lock file so a foreign or unreadable folder is untouched.
@@ -601,17 +612,43 @@ pub fn run(
         left_out: kind_totals(left_out),
         refused: scan.refused.clone(),
         skipped: scan.skipped.clone(),
+        personal_left_out: PersonalKind::ALL
+            .into_iter()
+            .filter(|kind| !chosen_personal.contains(kind))
+            .collect(),
         ..Report::default()
     };
 
-    let result = match Job::open(server, &phone.serial, &folder) {
-        Ok(mut job) => {
-            let copied = job.copy_all(&selected, &chosen, &mut report, progress);
-            drop(job);
-            copied
+    let result = (|| {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .to_string();
+        save_personal(
+            server,
+            &phone.serial,
+            &folder,
+            &stamp,
+            &chosen_personal,
+            &mut report.personal,
+            &mut |personal_progress| {
+                progress(&Progress {
+                    kind: chosen.first().copied().unwrap_or(Kind::Other),
+                    done_files: 0,
+                    total_files: 0,
+                    done_bytes: 0,
+                    total_bytes: 0,
+                    seconds_left: None,
+                    personal: Some(personal_progress.clone()),
+                });
+            },
+        )?;
+        if !chosen.is_empty() {
+            let mut job = Job::open(server, &phone.serial, &folder)?;
+            job.copy_all(&selected, &chosen, &mut report, progress)?;
         }
-        Err(err) => Err(err),
-    };
+        Ok(())
+    })();
     report.finished = result.is_ok();
     if let Some(entry) = info.backups.get_mut(record_index) {
         entry.ended = Some(now_secs().unwrap_or(started));
@@ -620,7 +657,14 @@ pub fn run(
             .failed
             .len()
             .saturating_add(report.refused.len())
-            .saturating_add(report.skipped.len());
+            .saturating_add(report.skipped.len())
+            .saturating_add(
+                report
+                    .personal
+                    .iter()
+                    .map(|result| usize::from(result.refused.is_some()) + result.problems.len())
+                    .fold(0usize, usize::saturating_add),
+            );
     }
     let save_info =
         write_json_atomic(&folder.join(INFO_FILE), &info).context("could not save moota.json");
@@ -1493,6 +1537,8 @@ mod tests {
             }],
             refused: vec![],
             skipped: vec![],
+            personal: vec![],
+            personal_left_out: vec![],
         };
         let val = serde_json::to_value(&report).unwrap();
         assert_eq!(val["copiedBytes"], 42);
@@ -1504,6 +1550,8 @@ mod tests {
         assert!(parsed.finished);
         assert!(parsed.kinds.is_empty());
         assert!(parsed.left_out.is_empty());
+        assert!(parsed.personal.is_empty());
+        assert!(parsed.personal_left_out.is_empty());
         assert_eq!(parsed.copied_bytes, 0);
         assert_eq!(parsed.already_had, 0);
 
@@ -1514,6 +1562,7 @@ mod tests {
             done_bytes: 50,
             total_bytes: 100,
             seconds_left: Some(3),
+            personal: None,
         };
         let pval = serde_json::to_value(&progress).unwrap();
         assert_eq!(pval["kind"], "music");
