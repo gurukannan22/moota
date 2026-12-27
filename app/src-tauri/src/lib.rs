@@ -1,3 +1,4 @@
+mod awake;
 mod commands;
 mod errors;
 mod jobs;

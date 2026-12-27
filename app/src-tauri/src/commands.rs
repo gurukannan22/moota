@@ -1,3 +1,4 @@
+use crate::awake::Awake;
 use crate::errors::AppError;
 use crate::jobs::JobState;
 use moota_engine::adb::{self, Server};
@@ -191,24 +192,17 @@ fn classify_devices(devices: Vec<adb::Device>) -> PhoneStatus {
     }
 }
 
-pub fn download_tool_with(
-    data_dir: &Path,
-    jobs: &JobState,
-    emit: impl FnMut(ToolProgress),
+fn download_real_tool(
+    dir: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), AppError> {
-    download_tool_using(
-        data_dir,
-        jobs,
-        |dir, stop, progress| {
-            tools::download(dir, stop, progress)
-                .map(|_| ())
-                .map_err(|err| AppError::from_chain(err.chain(), format!("{err:#}")))
-        },
-        emit,
-    )
+    tools::download(dir, stop, progress)
+        .map(|_| ())
+        .map_err(|err| AppError::from_chain(err.chain(), format!("{err:#}")))
 }
 
-fn download_tool_using(
+fn download_tool_using<A>(
     data_dir: &Path,
     jobs: &JobState,
     download: impl FnOnce(
@@ -216,9 +210,12 @@ fn download_tool_using(
         &std::sync::atomic::AtomicBool,
         &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<(), AppError>,
+    hold_awake: impl FnOnce() -> A,
     mut emit: impl FnMut(ToolProgress),
 ) -> Result<(), AppError> {
     let guard = jobs.try_start()?;
+    // Declared after `guard` so Rust drops the sleep hold before freeing the job slot.
+    let _awake = hold_awake();
     let mut gate = ProgressGate::new();
     download(data_dir, &guard.stop, &mut |done_bytes, total_bytes| {
         if gate.should_send(
@@ -233,10 +230,16 @@ fn download_tool_using(
     })
 }
 
-pub fn scan_phone_with(
+#[cfg(test)]
+fn scan_phone_with(server: &Server, jobs: &JobState, serial: &str) -> Result<ScanResult, AppError> {
+    scan_phone_using(server, jobs, serial, || ())
+}
+
+fn scan_phone_using<A>(
     server: &Server,
     jobs: &JobState,
     serial: &str,
+    hold_awake: impl FnOnce() -> A,
 ) -> Result<ScanResult, AppError> {
     if serial.trim().is_empty() {
         return Err(AppError::bad_input(
@@ -244,6 +247,8 @@ pub fn scan_phone_with(
         ));
     }
     let guard = jobs.try_start()?;
+    // Declared after `guard` so Rust drops the sleep hold before freeing the job slot.
+    let _awake = hold_awake();
     let server = server.clone().with_stop(Arc::clone(&guard.stop));
     let model = find_model(&server, serial)?;
     let scan = backup::scan(&server, serial)
@@ -264,12 +269,25 @@ pub fn scan_phone_with(
     })
 }
 
-pub fn start_backup_with(
+#[cfg(test)]
+fn start_backup_with(
     server: &Server,
     jobs: &JobState,
     serial: &str,
     folder: &str,
     kinds: &[Kind],
+    emit_progress: impl FnMut(&Progress),
+) -> Result<BackupReport, AppError> {
+    start_backup_using(server, jobs, serial, folder, kinds, || (), emit_progress)
+}
+
+fn start_backup_using<A>(
+    server: &Server,
+    jobs: &JobState,
+    serial: &str,
+    folder: &str,
+    kinds: &[Kind],
+    hold_awake: impl FnOnce() -> A,
     mut emit_progress: impl FnMut(&Progress),
 ) -> Result<BackupReport, AppError> {
     if serial.trim().is_empty() {
@@ -284,6 +302,8 @@ pub fn start_backup_with(
         ));
     }
     let guard = jobs.try_start()?;
+    // Declared after `guard` so Rust drops the sleep hold before freeing the job slot.
+    let _awake = hold_awake();
     let server = server.clone().with_stop(Arc::clone(&guard.stop));
     let model = find_model(&server, serial)?;
     let scan = backup::scan(&server, serial)
@@ -390,9 +410,15 @@ pub async fn download_tool(
     let jobs = state.inner().clone();
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        download_tool_with(&data_dir, &jobs, |progress| {
-            let _ = app_bg.emit("tool-progress", progress);
-        })
+        download_tool_using(
+            &data_dir,
+            &jobs,
+            download_real_tool,
+            Awake::hold,
+            |progress| {
+                let _ = app_bg.emit("tool-progress", progress);
+            },
+        )
     })
     .await
     .map_err(|_| AppError::failed("Could not download Google's phone connection tool."))?
@@ -404,9 +430,11 @@ pub async fn scan_phone(
     serial: String,
 ) -> Result<ScanResult, AppError> {
     let jobs = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || scan_phone_with(&default_server(), &jobs, &serial))
-        .await
-        .map_err(|_| AppError::failed("Could not look through the phone. Try again."))?
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_phone_using(&default_server(), &jobs, &serial, Awake::hold)
+    })
+    .await
+    .map_err(|_| AppError::failed("Could not look through the phone. Try again."))?
 }
 
 #[tauri::command]
@@ -420,12 +448,13 @@ pub async fn start_backup(
     let jobs = state.inner().clone();
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        start_backup_with(
+        start_backup_using(
             &default_server(),
             &jobs,
             &serial,
             &folder,
             &kinds,
+            Awake::hold,
             |progress| {
                 let _ = app_bg.emit("progress", progress);
             },
@@ -888,20 +917,26 @@ mod tests {
     fn download_tool_stopped_returns_stopped_and_frees_slot() {
         let jobs = JobState::new();
         let dir = tempfile::tempdir().unwrap();
+        let tracker = AwakeTracker::new(jobs.clone());
         let mut saw_stop = false;
         let err = download_tool_using(
             dir.path(),
             &jobs,
             |_dir, stop, _progress| {
+                assert_eq!(tracker.held(), 1);
                 jobs.stop();
                 saw_stop = stop.load(std::sync::atomic::Ordering::SeqCst);
                 Err(AppError::from_adb(adb::Error::Stopped))
             },
+            || tracker.hold(),
             |_| {},
         )
         .unwrap_err();
         assert!(saw_stop);
         assert_eq!(err.code, ErrorCode::Stopped);
+        assert_eq!(tracker.taken(), 1);
+        assert_eq!(tracker.held(), 0);
+        assert!(tracker.dropped_while_slot_taken());
         assert!(!jobs.is_running());
     }
 
@@ -909,14 +944,234 @@ mod tests {
     fn download_tool_failure_returns_failed_and_frees_slot() {
         let jobs = JobState::new();
         let dir = tempfile::tempdir().unwrap();
+        let tracker = AwakeTracker::new(jobs.clone());
         let err = download_tool_using(
             dir.path(),
             &jobs,
-            |_dir, _stop, _progress| Err(AppError::from_adb(adb::Error::Refused("no".into()))),
+            |_dir, _stop, _progress| {
+                assert_eq!(tracker.held(), 1);
+                Err(AppError::from_adb(adb::Error::Refused("no".into())))
+            },
+            || tracker.hold(),
             |_| {},
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::Failed);
+        assert_eq!(tracker.taken(), 1);
+        assert_eq!(tracker.held(), 0);
+        assert!(tracker.dropped_while_slot_taken());
+        assert!(!jobs.is_running());
+    }
+
+    struct AwakeTracker {
+        taken: Arc<std::sync::atomic::AtomicUsize>,
+        held: Arc<std::sync::atomic::AtomicUsize>,
+        dropped_while_slot_taken: Arc<AtomicBool>,
+        jobs: JobState,
+    }
+
+    impl AwakeTracker {
+        fn new(jobs: JobState) -> Self {
+            Self {
+                taken: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                held: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                dropped_while_slot_taken: Arc::new(AtomicBool::new(false)),
+                jobs,
+            }
+        }
+
+        fn hold(&self) -> FakeAwake {
+            self.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            FakeAwake {
+                held: Arc::clone(&self.held),
+                dropped_while_slot_taken: Arc::clone(&self.dropped_while_slot_taken),
+                jobs: self.jobs.clone(),
+            }
+        }
+
+        fn taken(&self) -> usize {
+            self.taken.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn held(&self) -> usize {
+            self.held.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn dropped_while_slot_taken(&self) -> bool {
+            self.dropped_while_slot_taken
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct FakeAwake {
+        held: Arc<std::sync::atomic::AtomicUsize>,
+        dropped_while_slot_taken: Arc<AtomicBool>,
+        jobs: JobState,
+    }
+
+    impl Drop for FakeAwake {
+        fn drop(&mut self) {
+            self.dropped_while_slot_taken
+                .store(self.jobs.is_running(), std::sync::atomic::Ordering::SeqCst);
+            self.held.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn awake_hold_covers_success_and_releases_before_slot() {
+        let phone = FakePhone::start();
+        phone.put(b"/storage/emulated/0/a.jpg", b"one", 1_700_000_001);
+        let server = Server::new(phone.addr());
+        let jobs = JobState::new();
+        let dest = tempfile::tempdir().unwrap();
+        let folder = backup_folder(&dest);
+
+        // download_tool_using
+        let dl_tracker = AwakeTracker::new(jobs.clone());
+        download_tool_using(
+            dest.path(),
+            &jobs,
+            |_dir, _stop, _progress| {
+                assert_eq!(dl_tracker.held(), 1);
+                Ok(())
+            },
+            || dl_tracker.hold(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(dl_tracker.taken(), 1);
+        assert_eq!(dl_tracker.held(), 0);
+        assert!(dl_tracker.dropped_while_slot_taken());
+        assert!(!jobs.is_running());
+
+        // scan_phone_using
+        let scan_tracker = AwakeTracker::new(jobs.clone());
+        let scan =
+            scan_phone_using(&server, &jobs, phone.serial(), || scan_tracker.hold()).unwrap();
+        assert_eq!(scan.files, 1);
+        assert_eq!(scan_tracker.taken(), 1);
+        assert_eq!(scan_tracker.held(), 0);
+        assert!(scan_tracker.dropped_while_slot_taken());
+        assert!(!jobs.is_running());
+
+        // start_backup_using
+        let bk_tracker = AwakeTracker::new(jobs.clone());
+        let mut saw_held = false;
+        let report = start_backup_using(
+            &server,
+            &jobs,
+            phone.serial(),
+            &folder,
+            &Kind::ALL,
+            || bk_tracker.hold(),
+            |_| {
+                if bk_tracker.held() == 1 {
+                    saw_held = true;
+                }
+            },
+        )
+        .unwrap();
+        assert!(report.report.finished);
+        assert!(saw_held);
+        assert_eq!(bk_tracker.taken(), 1);
+        assert_eq!(bk_tracker.held(), 0);
+        assert!(bk_tracker.dropped_while_slot_taken());
+        assert!(!jobs.is_running());
+    }
+
+    #[test]
+    fn awake_hold_releases_before_slot_on_panic() {
+        let jobs = JobState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = AwakeTracker::new(jobs.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = download_tool_using(
+                dir.path(),
+                &jobs,
+                |_dir, _stop, _progress| {
+                    assert_eq!(tracker.held(), 1);
+                    panic!("boom");
+                },
+                || tracker.hold(),
+                |_| {},
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(tracker.taken(), 1);
+        assert_eq!(tracker.held(), 0);
+        assert!(tracker.dropped_while_slot_taken());
+        assert!(!jobs.is_running());
+    }
+
+    #[test]
+    fn awake_hold_is_not_taken_when_slot_is_busy() {
+        let phone = FakePhone::start();
+        let server = Server::new(phone.addr());
+        let jobs = JobState::new();
+        let dest = tempfile::tempdir().unwrap();
+        let folder = backup_folder(&dest);
+        let _active = jobs.try_start().unwrap();
+        let tracker = AwakeTracker::new(jobs.clone());
+
+        let err = download_tool_using(
+            dest.path(),
+            &jobs,
+            |_dir, _stop, _progress| Ok(()),
+            || tracker.hold(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+
+        let err = scan_phone_using(&server, &jobs, phone.serial(), || tracker.hold()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+
+        let err = start_backup_using(
+            &server,
+            &jobs,
+            phone.serial(),
+            &folder,
+            &Kind::ALL,
+            || tracker.hold(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+
+        assert_eq!(tracker.taken(), 0);
+    }
+
+    #[test]
+    fn refused_awake_hold_still_completes_job() {
+        let phone = FakePhone::start();
+        phone.put(b"/storage/emulated/0/a.jpg", b"one", 1_700_000_001);
+        let server = Server::new(phone.addr());
+        let jobs = JobState::new();
+        let dest = tempfile::tempdir().unwrap();
+        let folder = backup_folder(&dest);
+
+        download_tool_using(
+            dest.path(),
+            &jobs,
+            |_dir, _stop, _progress| Ok(()),
+            || crate::awake::unwrap_hold(Err::<FakeAwake, _>("denied")),
+            |_| {},
+        )
+        .unwrap();
+
+        let report = start_backup_using(
+            &server,
+            &jobs,
+            phone.serial(),
+            &folder,
+            &Kind::ALL,
+            || crate::awake::unwrap_hold(Err::<FakeAwake, _>("denied")),
+            |_| {},
+        )
+        .unwrap();
+        assert!(report.report.finished);
+        assert_eq!(report.report.copied, 1);
         assert!(!jobs.is_running());
     }
 
