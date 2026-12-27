@@ -1,6 +1,7 @@
 //! Lists the phone's shared storage, copies it, and checks every copy against the phone.
 
 use crate::adb::{quote, Error, Server, Sync, MAX_COMMAND, MAX_PATH};
+use crate::kinds::{kind_of, Kind};
 use crate::names::{as_text, local_path, Taken};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,12 +11,17 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BATCH_FILES: usize = 200;
 const BATCH_BYTES: u64 = 256 * 1024 * 1024;
 const SPACE_MARGIN: u64 = 512 * 1024 * 1024;
 const CATALOG: &str = "catalog.jsonl";
+const INFO_FILE: &str = "moota.json";
+const REPORT_FILE: &str = "last-report.json";
+const FORMAT_VERSION: u32 = 1;
+const ETA_MIN_ELAPSED: Duration = Duration::from_secs(3);
+const ETA_MIN_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Root {
@@ -29,8 +35,17 @@ pub struct PhoneFile {
     pub path: Vec<u8>,
     pub size: u64,
     pub modified: i64,
+    pub kind: Kind,
     /// Path inside the backup's Files folder, before safe names are applied.
     relative: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KindTotal {
+    pub kind: Kind,
+    pub files: usize,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Default)]
@@ -47,6 +62,54 @@ impl Scan {
     pub fn bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
+
+    pub fn kinds(&self) -> Vec<KindTotal> {
+        kind_totals(self.files.iter())
+    }
+}
+
+fn kind_totals<'a>(files: impl IntoIterator<Item = &'a PhoneFile>) -> Vec<KindTotal> {
+    let mut totals = [0usize; Kind::ALL.len()];
+    let mut sizes = [0u64; Kind::ALL.len()];
+    for file in files {
+        let idx = file.kind as usize;
+        totals[idx] += 1;
+        sizes[idx] = sizes[idx].saturating_add(file.size);
+    }
+    Kind::ALL
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, kind)| {
+            (totals[i] > 0).then_some(KindTotal {
+                kind,
+                files: totals[i],
+                bytes: sizes[i],
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Phone {
+    pub serial: String,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRecord {
+    pub started: u64,
+    pub ended: Option<u64>,
+    pub finished: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupInfo {
+    pub format_version: u32,
+    pub phone: Phone,
+    pub backups: Vec<BackupRecord>,
 }
 
 /// One finished, checked copy. The catalog holds one of these per line.
@@ -59,29 +122,139 @@ struct Entry {
     sha256: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Problem {
     pub path: String,
     pub reason: String,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Report {
     pub finished: bool,
     pub found: usize,
     pub copied: usize,
     pub copied_bytes: u64,
     pub already_had: usize,
+    pub kinds: Vec<Kind>,
+    pub left_out: Vec<KindTotal>,
     pub failed: Vec<Problem>,
     pub refused: Vec<String>,
     pub skipped: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Progress {
+    pub kind: Kind,
     pub done_files: usize,
     pub total_files: usize,
     pub done_bytes: u64,
     pub total_bytes: u64,
+    pub seconds_left: Option<u64>,
+}
+
+struct ProgressTracker {
+    kind: Kind,
+    done_files: usize,
+    total_files: usize,
+    done_bytes: u64,
+    total_bytes: u64,
+    run_done_bytes: u64,
+    started: Instant,
+}
+
+impl ProgressTracker {
+    fn record_chunk(&mut self, bytes: u64, file_size: u64, accounted: &mut u64) {
+        self.run_done_bytes = self.run_done_bytes.saturating_add(bytes);
+        let allowed = file_size.saturating_sub(*accounted);
+        let delta = bytes.min(allowed);
+        *accounted += delta;
+        self.done_bytes = self.done_bytes.saturating_add(delta).min(self.total_bytes);
+    }
+
+    fn finish_file(&mut self, file_size: u64, accounted: u64) {
+        let remaining = file_size.saturating_sub(accounted);
+        self.done_bytes = self
+            .done_bytes
+            .saturating_add(remaining)
+            .min(self.total_bytes);
+        self.done_files = self.done_files.saturating_add(1).min(self.total_files);
+    }
+
+    fn snapshot(&self) -> Progress {
+        Progress {
+            kind: self.kind,
+            done_files: self.done_files,
+            total_files: self.total_files,
+            done_bytes: self.done_bytes,
+            total_bytes: self.total_bytes,
+            seconds_left: estimate_seconds_left(
+                self.run_done_bytes,
+                self.total_bytes,
+                self.done_bytes,
+                self.started.elapsed(),
+            ),
+        }
+    }
+}
+
+/// Estimates seconds remaining using only bytes moved and time passed in this run.
+/// Returns `None` until 3 seconds and 1 MiB have passed, or when done.
+fn estimate_seconds_left(
+    run_done_bytes: u64,
+    total_bytes: u64,
+    done_bytes: u64,
+    elapsed: Duration,
+) -> Option<u64> {
+    let remaining = total_bytes.checked_sub(done_bytes)?;
+    if remaining == 0 || elapsed < ETA_MIN_ELAPSED || run_done_bytes < ETA_MIN_BYTES {
+        return None;
+    }
+    let elapsed_ms = elapsed.as_millis();
+    let moved = u128::from(run_done_bytes);
+    // `moved` is at most u64::MAX, so `moved * 1000` cannot overflow u128.
+    let denom = moved * 1000;
+    let secs = match u128::from(remaining).checked_mul(elapsed_ms) {
+        Some(num) => num.div_ceil(denom),
+        None => {
+            let elapsed_secs = u128::from(elapsed.as_secs());
+            let whole = (u128::from(remaining) / moved).saturating_mul(elapsed_secs);
+            // Both factors are at most u64::MAX, so their product always fits in u128.
+            let extra = ((u128::from(remaining) % moved) * elapsed_secs).div_ceil(moved);
+            whole.saturating_add(extra)
+        }
+    };
+    Some(u64::try_from(secs).unwrap_or(u64::MAX))
+}
+
+/// Reads `moota.json` from a backup folder. Returns `Ok(None)` when the folder has none yet.
+pub fn read_info(folder: &Path) -> Result<Option<BackupInfo>> {
+    let path = folder.join(INFO_FILE);
+    let raw = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("could not read moota.json"),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&raw)
+        .context("could not read moota.json: it is damaged or incomplete")?;
+    if let Some(version) = value
+        .get("formatVersion")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > u64::from(FORMAT_VERSION))
+    {
+        bail!(
+            "this backup was made by a newer version of Moota (format {version}). \
+             Update Moota to open it"
+        );
+    }
+    let info: BackupInfo = serde_json::from_value(value)
+        .context("could not read moota.json: it is damaged or incomplete")?;
+    if info.format_version == 0 {
+        bail!("could not read moota.json: unknown format version 0");
+    }
+    Ok(Some(info))
 }
 
 pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
@@ -223,40 +396,172 @@ fn parse_record(record: &[u8], root: &Root) -> Option<PhoneFile> {
     let path = parts.next()?.to_vec();
     let inside = path.strip_prefix(root.path.as_slice())?;
     let relative = format!("{}{}", root.label, as_text(inside));
+    let kind = kind_of(&relative);
     Some(PhoneFile {
         path,
         size,
         modified,
+        kind,
         relative,
     })
 }
 
-/// Copies everything in `scan` into `folder`. Files already copied and unchanged are left alone.
-/// The report is saved in the folder whether or not the copy reaches the end.
+/// Copies the chosen kinds from `scan` into `folder`. Files already copied and unchanged are
+/// left alone. Both `moota.json` and `last-report.json` are updated atomically on success and
+/// on error.
 pub fn run(
     server: &Server,
-    serial: &str,
+    phone: &Phone,
     scan: &Scan,
+    kinds: &[Kind],
     folder: &Path,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report> {
+    let chosen: Vec<Kind> = Kind::ALL
+        .into_iter()
+        .filter(|k| kinds.contains(k))
+        .collect();
+    if chosen.is_empty() {
+        bail!("choose at least one kind of file to back up");
+    }
+    // Check before creating the folder or lock file so a foreign or unreadable folder is untouched.
+    if let Some(existing) = read_info(folder)? {
+        check_phone(&existing, phone)?;
+    }
+
     fs::create_dir_all(folder).with_context(|| format!("could not create {}", folder.display()))?;
     // On Windows this also lifts the 260-character limit on paths.
     let folder = fs::canonicalize(folder)?;
     let _lock = FolderLock::take(&folder)?;
+
+    let mut info = match read_info(&folder)? {
+        Some(mut existing) => {
+            check_phone(&existing, phone)?;
+            if phone.model.is_some() {
+                existing.phone.model = phone.model.clone();
+            }
+            existing
+        }
+        None => BackupInfo {
+            format_version: FORMAT_VERSION,
+            phone: phone.clone(),
+            backups: Vec::new(),
+        },
+    };
+    let started = now_secs()?;
+    info.backups.push(BackupRecord {
+        started,
+        ended: None,
+        finished: false,
+    });
+    let record_index = info.backups.len() - 1;
+    write_json_atomic(&folder.join(INFO_FILE), &info).context("could not save moota.json")?;
+
+    let mut selected = Vec::new();
+    let mut left_out = Vec::new();
+    for file in &scan.files {
+        if chosen.contains(&file.kind) {
+            selected.push(file);
+        } else {
+            left_out.push(file);
+        }
+    }
+    // Stable sort keeps listing order within each kind while grouping by kind.
+    selected.sort_by_key(|f| f.kind);
+
     let mut report = Report {
-        found: scan.files.len(),
+        found: selected.len(),
+        kinds: chosen.clone(),
+        left_out: kind_totals(left_out),
         refused: scan.refused.clone(),
         skipped: scan.skipped.clone(),
         ..Report::default()
     };
-    let mut job = Job::open(server, serial, &folder)?;
-    let result = job.copy_all(scan, &mut report, progress);
-    drop(job);
+
+    let result = match Job::open(server, &phone.serial, &folder) {
+        Ok(mut job) => {
+            let copied = job.copy_all(&selected, &chosen, &mut report, progress);
+            drop(job);
+            copied
+        }
+        Err(err) => Err(err),
+    };
     report.finished = result.is_ok();
-    let written = serde_json::to_vec_pretty(&report)?;
-    fs::write(folder.join("last-report.json"), written).context("could not save the report")?;
-    result.map(|()| report)
+    if let Some(entry) = info.backups.get_mut(record_index) {
+        entry.ended = Some(now_secs().unwrap_or(started));
+        entry.finished = result.is_ok();
+    }
+    let save_info =
+        write_json_atomic(&folder.join(INFO_FILE), &info).context("could not save moota.json");
+    let save_report =
+        write_json_atomic(&folder.join(REPORT_FILE), &report).context("could not save the report");
+    match result {
+        Ok(()) => {
+            save_info?;
+            save_report?;
+            Ok(report)
+        }
+        Err(err) => {
+            // Never let a problem saving metadata at the end hide the copy's own error.
+            let _ = save_info;
+            let _ = save_report;
+            Err(err)
+        }
+    }
+}
+
+fn check_phone(info: &BackupInfo, phone: &Phone) -> Result<()> {
+    if info.phone.serial != phone.serial {
+        let owner = info
+            .phone
+            .model
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&info.phone.serial);
+        bail!("this folder holds the backup of another phone ({owner}). Choose another folder");
+    }
+    Ok(())
+}
+
+fn now_secs() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("the computer's clock is set before 1970")?
+        .as_secs())
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let data = serde_json::to_vec_pretty(value)?;
+    let parent = path
+        .parent()
+        .with_context(|| format!("{} has no parent folder", path.display()))?;
+    let name = path.file_name().and_then(OsStr::to_str).unwrap_or("file");
+    let pid = std::process::id();
+    let mut n = 0u64;
+    let (tmp_path, mut file) = loop {
+        let candidate = parent.join(format!(".{name}.{pid}.{n}.tmp"));
+        n += 1;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| -> Result<()> {
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 /// Unlocks explicitly on drop so a descriptor briefly inherited by a child process
@@ -300,11 +605,17 @@ impl Drop for Job<'_> {
     }
 }
 
+struct Todo<'a> {
+    file: &'a PhoneFile,
+    accounted: u64,
+}
+
 struct Pending<'a> {
     file: &'a PhoneFile,
     part: PathBuf,
     sha256: String,
     size: u64,
+    accounted: u64,
 }
 
 impl<'a> Job<'a> {
@@ -343,40 +654,68 @@ impl<'a> Job<'a> {
 
     fn copy_all(
         &mut self,
-        scan: &Scan,
+        selected: &[&PhoneFile],
+        chosen: &[Kind],
         report: &mut Report,
         progress: &mut dyn FnMut(&Progress),
     ) -> Result<()> {
-        let todo: Vec<&PhoneFile> = scan.files.iter().filter(|f| !self.is_copied(f)).collect();
-        report.already_had = scan.files.len() - todo.len();
-        let total_bytes: u64 = todo.iter().map(|f| f.size).sum();
+        let mut todo = Vec::new();
+        let mut already_bytes = 0u64;
+        let mut todo_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        for &file in selected {
+            total_bytes = total_bytes.saturating_add(file.size);
+            if self.is_copied(file) {
+                already_bytes = already_bytes.saturating_add(file.size);
+            } else {
+                todo_bytes = todo_bytes.saturating_add(file.size);
+                todo.push(file);
+            }
+        }
+        report.already_had = selected.len() - todo.len();
         let free = fs4::available_space(self.folder)?;
-        if total_bytes.saturating_add(SPACE_MARGIN) > free {
+        if todo_bytes.saturating_add(SPACE_MARGIN) > free {
             bail!(
                 "not enough space: the backup needs {} and {} is free",
-                human(total_bytes + SPACE_MARGIN),
+                human(todo_bytes.saturating_add(SPACE_MARGIN)),
                 human(free)
             );
         }
 
-        let mut state = Progress {
-            done_files: 0,
-            total_files: todo.len(),
-            done_bytes: 0,
+        let initial_kind = todo
+            .first()
+            .or_else(|| selected.first())
+            .map(|f| f.kind)
+            .or_else(|| chosen.first().copied())
+            .unwrap_or(Kind::Other);
+        let mut tracker = ProgressTracker {
+            kind: initial_kind,
+            done_files: report.already_had,
+            total_files: selected.len(),
+            done_bytes: already_bytes,
             total_bytes,
+            run_done_bytes: 0,
+            started: Instant::now(),
         };
+        // Send one progress update before touching the first file so the bar starts accurately.
+        progress(&tracker.snapshot());
+
         let mut rest = todo.as_slice();
         while !rest.is_empty() {
-            let (batch, later) = rest.split_at(batch_len(rest));
+            let (slice, later) = rest.split_at(batch_len(rest));
             rest = later;
-            let mut again = self.copy_batch(batch, report, &mut state, progress, true)?;
+            tracker.kind = slice[0].kind;
+            let batch: Vec<Todo<'_>> = slice
+                .iter()
+                .map(|&file| Todo { file, accounted: 0 })
+                .collect();
+            let again = self.copy_batch(batch, report, &mut tracker, progress, true)?;
             if !again.is_empty() {
                 // A file can change while it is being read. One more try settles most of these.
-                again = self.copy_batch(&again, report, &mut state, progress, false)?;
-                debug_assert!(again.is_empty());
+                let leftover = self.copy_batch(again, report, &mut tracker, progress, false)?;
+                debug_assert!(leftover.is_empty());
             }
-            state.done_files += batch.len();
-            progress(&state);
+            progress(&tracker.snapshot());
         }
         self.clean_unfinished();
         Ok(())
@@ -400,14 +739,15 @@ impl<'a> Job<'a> {
     /// Copies a batch, then asks the phone for checksums. Returns the files worth another try.
     fn copy_batch<'f>(
         &mut self,
-        batch: &[&'f PhoneFile],
+        batch: Vec<Todo<'f>>,
         report: &mut Report,
-        state: &mut Progress,
+        tracker: &mut ProgressTracker,
         progress: &mut dyn FnMut(&Progress),
         may_retry: bool,
-    ) -> Result<Vec<&'f PhoneFile>> {
+    ) -> Result<Vec<Todo<'f>>> {
         let mut pending = Vec::new();
-        for &file in batch {
+        for mut todo in batch {
+            let file = todo.file;
             if file.path.len() > MAX_PATH {
                 report.failed.push(Problem {
                     path: as_text(&file.path),
@@ -416,15 +756,17 @@ impl<'a> Job<'a> {
                         file.path.len()
                     ),
                 });
+                tracker.finish_file(file.size, todo.accounted);
                 continue;
             }
             let (part, out) = self.create_part()?;
-            match self.fetch(file, out, state, progress, may_retry) {
+            match self.fetch(file, out, tracker, &mut todo.accounted, progress, may_retry) {
                 Ok((sha256, size)) => pending.push(Pending {
                     file,
                     part,
                     sha256,
                     size,
+                    accounted: todo.accounted,
                 }),
                 Err(Error::Refused(reason)) => {
                     self.sync = None;
@@ -433,6 +775,7 @@ impl<'a> Job<'a> {
                         path: as_text(&file.path),
                         reason,
                     });
+                    tracker.finish_file(file.size, todo.accounted);
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -450,6 +793,7 @@ impl<'a> Job<'a> {
                     Ok(()) => {
                         report.copied += 1;
                         report.copied_bytes += item.size;
+                        tracker.finish_file(item.file.size, item.accounted);
                     }
                     Err(err) if is_local_path_too_long(&err) => {
                         let _ = self.delete_part(&item.part);
@@ -457,13 +801,17 @@ impl<'a> Job<'a> {
                             path: as_text(&item.file.path),
                             reason: "its path is too long to save on this computer; a backup folder with a shorter path may help".into(),
                         });
+                        tracker.finish_file(item.file.size, item.accounted);
                     }
                     Err(err) => return Err(err),
                 }
             } else {
                 self.delete_part(&item.part)?;
                 if may_retry {
-                    again.push(item.file);
+                    again.push(Todo {
+                        file: item.file,
+                        accounted: item.accounted,
+                    });
                 } else {
                     let reason = match sum {
                         Some(_) => "it kept changing while it was being copied",
@@ -473,6 +821,7 @@ impl<'a> Job<'a> {
                         path: as_text(&item.file.path),
                         reason: reason.into(),
                     });
+                    tracker.finish_file(item.file.size, item.accounted);
                 }
             }
         }
@@ -513,7 +862,8 @@ impl<'a> Job<'a> {
         &mut self,
         file: &PhoneFile,
         mut out: File,
-        state: &mut Progress,
+        tracker: &mut ProgressTracker,
+        accounted: &mut u64,
         progress: &mut dyn FnMut(&Progress),
         count: bool,
     ) -> std::result::Result<(String, u64), Error> {
@@ -528,8 +878,8 @@ impl<'a> Job<'a> {
             out.write_all(piece)?;
             size += piece.len() as u64;
             if count {
-                state.done_bytes += piece.len() as u64;
-                progress(state);
+                tracker.record_chunk(piece.len() as u64, file.size, accounted);
+                progress(&tracker.snapshot());
             }
             Ok(())
         })?;
@@ -757,10 +1107,17 @@ fn free_older_path(folder: &Path, stamp: &str, local: &str) -> Result<PathBuf> {
 }
 
 fn batch_len(files: &[&PhoneFile]) -> usize {
-    let mut bytes = 0;
+    let Some(first) = files.first() else {
+        return 0;
+    };
+    let kind = first.kind;
+    let mut bytes = 0u64;
     let mut count = 0;
     for file in files.iter().take(BATCH_FILES) {
-        bytes += file.size;
+        if file.kind != kind {
+            break;
+        }
+        bytes = bytes.saturating_add(file.size);
         if count > 0 && bytes > BATCH_BYTES {
             break;
         }
@@ -905,9 +1262,9 @@ mod tests {
             path: b"/storage/emulated/0/note.txt".to_vec(),
             size: 3,
             modified: 1_700_000_001,
+            kind: Kind::Documents,
             relative: "Internal storage/note.txt".into(),
         };
-
         let part1 = dir.path().join("Unfinished/moota-0.part");
         fs::write(&part1, b"one").unwrap();
         job.owned_parts.insert(part1.clone());
@@ -916,6 +1273,7 @@ mod tests {
             part: part1,
             sha256: "a".repeat(64),
             size: 3,
+            accounted: 3,
         })
         .unwrap();
 
@@ -926,6 +1284,7 @@ mod tests {
                 part: missing,
                 sha256: "b".repeat(64),
                 size: 3,
+                accounted: 3,
             })
             .unwrap_err();
         assert!(
@@ -954,6 +1313,7 @@ mod tests {
             part: part2,
             sha256: "b".repeat(64),
             size: 3,
+            accounted: 3,
         })
         .unwrap();
         assert_eq!(
@@ -977,5 +1337,222 @@ mod tests {
         assert!(is_local_path_too_long(&too_long));
         assert!(!is_local_path_too_long(&denied));
         assert!(!is_local_path_too_long(&full));
+    }
+
+    #[test]
+    fn estimate_seconds_left_handles_zero_done_and_overflow() {
+        let one_mib = 1024 * 1024;
+        // Too early or too few bytes moved in this run.
+        assert_eq!(
+            estimate_seconds_left(one_mib, 10 * one_mib, one_mib, Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            estimate_seconds_left(one_mib - 1, 10 * one_mib, one_mib, Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(
+            estimate_seconds_left(0, 10 * one_mib, 0, Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(
+            estimate_seconds_left(0, 0, 0, Duration::from_secs(10)),
+            None
+        );
+        // Done (or past total).
+        assert_eq!(
+            estimate_seconds_left(
+                5 * one_mib,
+                5 * one_mib,
+                5 * one_mib,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        assert_eq!(
+            estimate_seconds_left(
+                5 * one_mib,
+                5 * one_mib,
+                6 * one_mib,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        // Normal estimate, rounded up.
+        assert_eq!(
+            estimate_seconds_left(one_mib, 3 * one_mib, one_mib, Duration::from_secs(4)),
+            Some(8)
+        );
+        assert_eq!(
+            estimate_seconds_left(
+                2 * one_mib,
+                5 * one_mib,
+                2 * one_mib,
+                Duration::from_secs(3)
+            ),
+            Some(5)
+        );
+        // Huge sizes and durations never overflow or panic.
+        assert_eq!(
+            estimate_seconds_left(u64::MAX, u64::MAX, 0, Duration::from_secs(u64::MAX)),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            estimate_seconds_left(
+                u64::MAX,
+                u64::MAX,
+                u64::MAX / 2,
+                Duration::from_secs(u64::MAX)
+            ),
+            Some(u64::MAX - u64::MAX / 2)
+        );
+        assert_eq!(
+            estimate_seconds_left(one_mib, u64::MAX, 0, Duration::from_secs(u64::MAX)),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn batch_len_never_mixes_kinds() {
+        let make = |kind| PhoneFile {
+            path: b"/s/0/f".to_vec(),
+            size: 10,
+            modified: 1,
+            kind,
+            relative: "Internal storage/f".into(),
+        };
+        let a = make(Kind::Photos);
+        let b = make(Kind::Photos);
+        let c = make(Kind::Videos);
+        let refs = [&a, &b, &c];
+        assert_eq!(batch_len(&refs), 2);
+        assert_eq!(batch_len(&refs[2..]), 1);
+        assert_eq!(batch_len(&[]), 0);
+    }
+
+    #[test]
+    fn scan_kinds_returns_only_present_kinds_in_order() {
+        let make = |kind, size| PhoneFile {
+            path: b"/s/0/f".to_vec(),
+            size,
+            modified: 1,
+            kind,
+            relative: "Internal storage/f".into(),
+        };
+        let scan = Scan {
+            files: vec![
+                make(Kind::Other, 5),
+                make(Kind::Photos, 10),
+                make(Kind::Other, 7),
+                make(Kind::Chats, 20),
+            ],
+            ..Scan::default()
+        };
+        assert_eq!(
+            scan.kinds(),
+            vec![
+                KindTotal {
+                    kind: Kind::Photos,
+                    files: 1,
+                    bytes: 10,
+                },
+                KindTotal {
+                    kind: Kind::Chats,
+                    files: 1,
+                    bytes: 20,
+                },
+                KindTotal {
+                    kind: Kind::Other,
+                    files: 2,
+                    bytes: 12,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn report_deserializes_with_defaults_and_serializes_camel_case() {
+        let report = Report {
+            finished: true,
+            found: 2,
+            copied: 1,
+            copied_bytes: 42,
+            already_had: 1,
+            kinds: vec![Kind::Photos],
+            left_out: vec![KindTotal {
+                kind: Kind::Videos,
+                files: 3,
+                bytes: 99,
+            }],
+            failed: vec![Problem {
+                path: "/p".into(),
+                reason: "no".into(),
+            }],
+            refused: vec![],
+            skipped: vec![],
+        };
+        let val = serde_json::to_value(&report).unwrap();
+        assert_eq!(val["copiedBytes"], 42);
+        assert_eq!(val["alreadyHad"], 1);
+        assert_eq!(val["kinds"], serde_json::json!(["photos"]));
+        assert_eq!(val["leftOut"][0]["kind"], "videos");
+        let parsed: Report =
+            serde_json::from_str(r#"{"finished":true,"found":1,"copied":1}"#).unwrap();
+        assert!(parsed.finished);
+        assert!(parsed.kinds.is_empty());
+        assert!(parsed.left_out.is_empty());
+        assert_eq!(parsed.copied_bytes, 0);
+        assert_eq!(parsed.already_had, 0);
+
+        let progress = Progress {
+            kind: Kind::Music,
+            done_files: 1,
+            total_files: 2,
+            done_bytes: 50,
+            total_bytes: 100,
+            seconds_left: Some(3),
+        };
+        let pval = serde_json::to_value(&progress).unwrap();
+        assert_eq!(pval["kind"], "music");
+        assert_eq!(pval["doneFiles"], 1);
+        assert_eq!(pval["totalFiles"], 2);
+        assert_eq!(pval["doneBytes"], 50);
+        assert_eq!(pval["totalBytes"], 100);
+        assert_eq!(pval["secondsLeft"], 3);
+    }
+
+    #[test]
+    fn write_json_atomic_replaces_file_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moota.json");
+        let first = BackupInfo {
+            format_version: FORMAT_VERSION,
+            phone: Phone {
+                serial: "ABC".into(),
+                model: None,
+            },
+            backups: vec![],
+        };
+        write_json_atomic(&path, &first).unwrap();
+        let second = BackupInfo {
+            format_version: FORMAT_VERSION,
+            phone: Phone {
+                serial: "ABC".into(),
+                model: Some("Pixel 9".into()),
+            },
+            backups: vec![BackupRecord {
+                started: 100,
+                ended: Some(200),
+                finished: true,
+            }],
+        };
+        write_json_atomic(&path, &second).unwrap();
+        let read = read_info(dir.path()).unwrap().unwrap();
+        assert_eq!(read, second);
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![OsStr::new("moota.json").to_os_string()]);
     }
 }

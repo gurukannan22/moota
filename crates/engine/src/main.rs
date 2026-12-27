@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use moota_engine::adb::{self, Device, Server};
-use moota_engine::backup::{self, human, Progress, Report};
+use moota_engine::backup::{self, human, Phone, Progress, Report};
+use moota_engine::kinds::Kind;
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -104,7 +105,11 @@ fn run() -> Result<bool> {
         }
         Action::Backup { folder } => {
             let mut meter = Meter::new();
-            let result = backup::run(&server, &phone.serial, &scan, &folder, &mut |p| {
+            let target = Phone {
+                serial: phone.serial.clone(),
+                model: phone.model.clone(),
+            };
+            let result = backup::run(&server, &target, &scan, &Kind::ALL, &folder, &mut |p| {
                 meter.show(p)
             });
             meter.end();
