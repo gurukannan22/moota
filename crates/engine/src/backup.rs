@@ -15,6 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BATCH_FILES: usize = 200;
 const BATCH_BYTES: u64 = 256 * 1024 * 1024;
+// Closes a batch after five seconds so a stop or an unplugged cable loses little
+// work, at the price of one more checksum call.
+const BATCH_TIME: Duration = Duration::from_secs(5);
 const SPACE_MARGIN: u64 = 512 * 1024 * 1024;
 const CATALOG: &str = "catalog.jsonl";
 const INFO_FILE: &str = "moota.json";
@@ -708,6 +711,7 @@ struct Job<'a> {
     stamp: String,
     owned_parts: HashSet<PathBuf>,
     next_part: u64,
+    batch_time: Duration,
 }
 
 impl Drop for Job<'_> {
@@ -761,6 +765,7 @@ impl<'a> Job<'a> {
             stamp,
             owned_parts: HashSet::new(),
             next_part: 0,
+            batch_time: BATCH_TIME,
         })
     }
 
@@ -815,18 +820,20 @@ impl<'a> Job<'a> {
         let mut rest = todo.as_slice();
         while !rest.is_empty() {
             self.server.check_stopped()?;
-            let (slice, later) = rest.split_at(batch_len(rest));
-            rest = later;
+            let slice = &rest[..batch_len(rest)];
             tracker.kind = slice[0].kind;
             let batch: Vec<Todo<'_>> = slice
                 .iter()
                 .map(|&file| Todo { file, accounted: 0 })
                 .collect();
-            let again = self.copy_batch(batch, report, &mut tracker, progress, true)?;
+            let (again, taken) = self.copy_batch(batch, report, &mut tracker, progress, true)?;
+            debug_assert!(taken > 0);
+            rest = &rest[taken..];
             if !again.is_empty() {
                 self.server.check_stopped()?;
                 // A file can change while it is being read. One more try settles most of these.
-                let leftover = self.copy_batch(again, report, &mut tracker, progress, false)?;
+                let (leftover, _) =
+                    self.copy_batch(again, report, &mut tracker, progress, false)?;
                 debug_assert!(leftover.is_empty());
             }
             progress(&tracker.snapshot());
@@ -850,7 +857,8 @@ impl<'a> Job<'a> {
         path
     }
 
-    /// Copies a batch, then asks the phone for checksums. Returns the files worth another try.
+    /// Copies a batch, then asks the phone for checksums. Returns the files worth another try
+    /// and how many files were taken from `batch`.
     fn copy_batch<'f>(
         &mut self,
         batch: Vec<Todo<'f>>,
@@ -858,10 +866,18 @@ impl<'a> Job<'a> {
         tracker: &mut ProgressTracker,
         progress: &mut dyn FnMut(&Progress),
         may_retry: bool,
-    ) -> Result<Vec<Todo<'f>>> {
+    ) -> Result<(Vec<Todo<'f>>, usize)> {
         let mut pending = Vec::new();
+        let batch_started = Instant::now();
+        let mut taken_count = 0usize;
         for mut todo in batch {
+            // Only limit first-try batches and only between files; retried leftovers have
+            // nowhere to be put back.
+            if may_retry && taken_count > 0 && batch_started.elapsed() >= self.batch_time {
+                break;
+            }
             self.server.check_stopped()?;
+            taken_count += 1;
             let file = todo.file;
             if file.path.len() > MAX_PATH {
                 report.failed.push(Problem {
@@ -941,7 +957,7 @@ impl<'a> Job<'a> {
             }
         }
         self.catalog.sync_data()?;
-        Ok(again)
+        Ok((again, taken_count))
     }
 
     fn create_part(&mut self) -> std::result::Result<(PathBuf, File), Error> {
@@ -1989,5 +2005,315 @@ mod tests {
         fs::write(&file_parent, b"file").unwrap();
         let err = suggest_folder(&file_parent, "MINE", Some("Pixel 8")).unwrap_err();
         assert!(format!("{err:#}").contains("not a folder"));
+    }
+
+    fn run_with_batch_time(
+        server: &Server,
+        phone: &Phone,
+        scan: &Scan,
+        kinds: &[Kind],
+        folder: &Path,
+        batch_time: Duration,
+        progress: &mut dyn FnMut(&Progress),
+    ) -> Result<Report> {
+        fs::create_dir_all(folder)?;
+        let folder = fs::canonicalize(folder)?;
+        let mut selected: Vec<&PhoneFile> = scan
+            .files
+            .iter()
+            .filter(|f| kinds.contains(&f.kind))
+            .collect();
+        selected.sort_by_key(|f| f.kind);
+        let mut report = Report {
+            found: selected.len(),
+            kinds: kinds.to_vec(),
+            refused: scan.refused.clone(),
+            skipped: scan.skipped.clone(),
+            ..Report::default()
+        };
+        let mut job = Job::open(server, &phone.serial, &folder)?;
+        job.batch_time = batch_time;
+        let res = job.copy_all(&selected, kinds, &mut report, progress);
+        drop(job);
+        report.finished = res.is_ok();
+        res.map(|()| report)
+    }
+
+    #[test]
+    fn batch_time_zero_copies_multiple_kinds_once_each_and_cleans_unfinished() {
+        let phone = fake_phone::FakePhone::start();
+        let entries: &[(&[u8], &[u8])] = &[
+            (b"/storage/emulated/0/p1.jpg", b"photo-one"),
+            (b"/storage/emulated/0/p2.jpg", b"photo-two"),
+            (b"/storage/emulated/0/p3.jpg", b"photo-three"),
+            (b"/storage/emulated/0/d1.pdf", b"doc-one"),
+            (b"/storage/emulated/0/d2.txt", b"doc-two"),
+        ];
+        for (i, &(path, data)) in entries.iter().enumerate() {
+            phone.put(path, data, 1_700_000_001 + i as u64);
+        }
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let scan = scan(&server, &dev.serial).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        let report = run_with_batch_time(
+            &server,
+            &dev,
+            &scan,
+            &Kind::ALL,
+            dest.path(),
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(report.finished);
+        assert_eq!(report.copied, entries.len());
+        assert_eq!(phone.recv_log().len(), entries.len());
+        let mut seen = HashSet::new();
+        for p in phone.recv_log() {
+            assert!(seen.insert(p), "file fetched more than once");
+        }
+        for &(path, data) in entries {
+            let name = std::str::from_utf8(path)
+                .unwrap()
+                .strip_prefix("/storage/emulated/0/")
+                .unwrap();
+            let saved = dest
+                .path()
+                .join("Files")
+                .join("Internal storage")
+                .join(name);
+            assert_eq!(fs::read(saved).unwrap(), data);
+        }
+        let unfinished = dest.path().join("Unfinished");
+        assert!(!unfinished.exists() || fs::read_dir(&unfinished).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn batch_time_zero_keeps_earlier_files_when_phone_drops_on_third() {
+        let phone = fake_phone::FakePhone::start();
+        let third_data = vec![b'3'; 200_000];
+        phone.put(b"/storage/emulated/0/f1.jpg", b"one", 1_700_000_001);
+        phone.put(b"/storage/emulated/0/f2.jpg", b"two", 1_700_000_002);
+        phone.put(b"/storage/emulated/0/f3.jpg", &third_data, 1_700_000_003);
+        phone.put(b"/storage/emulated/0/f4.jpg", b"four", 1_700_000_004);
+        phone.set_drop_halfway(Some(b"/storage/emulated/0/f3.jpg"));
+
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let scan_res = scan(&server, &dev.serial).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        let err = run_with_batch_time(
+            &server,
+            &dev,
+            &scan_res,
+            &Kind::ALL,
+            dest.path(),
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err.downcast_ref::<Error>(), Some(Error::Lost(_))));
+
+        let files_dir = dest.path().join("Files").join("Internal storage");
+        assert_eq!(fs::read(files_dir.join("f1.jpg")).unwrap(), b"one");
+        assert_eq!(fs::read(files_dir.join("f2.jpg")).unwrap(), b"two");
+        assert!(!files_dir.join("f3.jpg").exists());
+        assert!(!files_dir.join("f4.jpg").exists());
+        let known = read_catalog(&dest.path().join(CATALOG)).unwrap();
+        assert_eq!(known.len(), 2);
+        assert!(known.contains_key("/storage/emulated/0/f1.jpg"));
+        assert!(known.contains_key("/storage/emulated/0/f2.jpg"));
+
+        phone.set_drop_halfway(None);
+        phone.clear_recv_log();
+        let resumed = run_with_batch_time(
+            &server,
+            &dev,
+            &scan_res,
+            &Kind::ALL,
+            dest.path(),
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(resumed.finished);
+        assert_eq!(resumed.already_had, 2);
+        assert_eq!(resumed.copied, 2);
+        assert_eq!(
+            phone.recv_log(),
+            vec![
+                b"/storage/emulated/0/f3.jpg".to_vec(),
+                b"/storage/emulated/0/f4.jpg".to_vec(),
+            ]
+        );
+        assert_eq!(fs::read(files_dir.join("f3.jpg")).unwrap(), third_data);
+        assert_eq!(fs::read(files_dir.join("f4.jpg")).unwrap(), b"four");
+    }
+
+    #[test]
+    fn long_batch_time_keeps_no_file_when_phone_drops_on_third() {
+        let phone = fake_phone::FakePhone::start();
+        let third_data = vec![b'3'; 200_000];
+        phone.put(b"/storage/emulated/0/f1.jpg", b"one", 1_700_000_001);
+        phone.put(b"/storage/emulated/0/f2.jpg", b"two", 1_700_000_002);
+        phone.put(b"/storage/emulated/0/f3.jpg", &third_data, 1_700_000_003);
+        phone.put(b"/storage/emulated/0/f4.jpg", b"four", 1_700_000_004);
+        phone.set_drop_halfway(Some(b"/storage/emulated/0/f3.jpg"));
+
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let scan_res = scan(&server, &dev.serial).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        let err = run_with_batch_time(
+            &server,
+            &dev,
+            &scan_res,
+            &Kind::ALL,
+            dest.path(),
+            Duration::from_secs(3600),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err.downcast_ref::<Error>(), Some(Error::Lost(_))));
+
+        assert!(!dest.path().join("Files").exists());
+        assert!(read_catalog(&dest.path().join(CATALOG)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_time_zero_retries_corrupt_once_and_reports_always_corrupt_once() {
+        let phone = fake_phone::FakePhone::start();
+        phone.put(b"/storage/emulated/0/a.jpg", b"alpha", 1_700_000_001);
+        phone.put(b"/storage/emulated/0/b.jpg", b"beta", 1_700_000_002);
+        phone.put(b"/storage/emulated/0/c.jpg", b"gamma", 1_700_000_003);
+        phone.put(b"/storage/emulated/0/d.jpg", b"delta", 1_700_000_004);
+        phone.set_corrupt_once(b"/storage/emulated/0/a.jpg");
+        phone.set_corrupt_always(b"/storage/emulated/0/b.jpg");
+
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let scan_res = scan(&server, &dev.serial).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        let report = run_with_batch_time(
+            &server,
+            &dev,
+            &scan_res,
+            &Kind::ALL,
+            dest.path(),
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(report.finished);
+        assert_eq!(report.copied, 3);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].path, "/storage/emulated/0/b.jpg");
+        let files_dir = dest.path().join("Files").join("Internal storage");
+        assert_eq!(fs::read(files_dir.join("a.jpg")).unwrap(), b"alpha");
+        assert!(!files_dir.join("b.jpg").exists());
+        assert_eq!(fs::read(files_dir.join("c.jpg")).unwrap(), b"gamma");
+        assert_eq!(fs::read(files_dir.join("d.jpg")).unwrap(), b"delta");
+    }
+
+    #[test]
+    fn batch_time_zero_refused_first_file_does_not_loop_or_skip_next() {
+        let phone = fake_phone::FakePhone::start();
+        phone.put(b"/storage/emulated/0/first.jpg", b"1", 1_700_000_001);
+        phone.put(b"/storage/emulated/0/second.jpg", b"2", 1_700_000_002);
+        phone.put(b"/storage/emulated/0/third.jpg", b"3", 1_700_000_003);
+        phone.refuse_recv(b"/storage/emulated/0/first.jpg", "Permission denied");
+
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let scan_res = scan(&server, &dev.serial).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        let report = run_with_batch_time(
+            &server,
+            &dev,
+            &scan_res,
+            &Kind::ALL,
+            dest.path(),
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(report.finished);
+        assert_eq!(report.copied, 2);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].path, "/storage/emulated/0/first.jpg");
+        let files_dir = dest.path().join("Files").join("Internal storage");
+        assert!(!files_dir.join("first.jpg").exists());
+        assert_eq!(fs::read(files_dir.join("second.jpg")).unwrap(), b"2");
+        assert_eq!(fs::read(files_dir.join("third.jpg")).unwrap(), b"3");
+        assert_eq!(
+            phone.recv_log(),
+            vec![
+                b"/storage/emulated/0/first.jpg".to_vec(),
+                b"/storage/emulated/0/second.jpg".to_vec(),
+                b"/storage/emulated/0/third.jpg".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_done_files_rises_during_run_and_never_falls() {
+        let phone = fake_phone::FakePhone::start();
+        phone.put(b"/storage/emulated/0/f1.jpg", b"one", 1_700_000_001);
+        phone.put(b"/storage/emulated/0/f2.jpg", b"two", 1_700_000_002);
+        phone.put(b"/storage/emulated/0/f3.jpg", b"three", 1_700_000_003);
+        phone.put(b"/storage/emulated/0/f4.jpg", b"four", 1_700_000_004);
+
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let scan_res = scan(&server, &dev.serial).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        let mut counts = Vec::new();
+        let report = run_with_batch_time(
+            &server,
+            &dev,
+            &scan_res,
+            &Kind::ALL,
+            dest.path(),
+            Duration::ZERO,
+            &mut |p| counts.push(p.done_files),
+        )
+        .unwrap();
+        assert!(report.finished);
+        assert_eq!(counts.first().copied(), Some(0));
+        assert_eq!(counts.last().copied(), Some(4));
+        for pair in counts.windows(2) {
+            assert!(pair[0] <= pair[1], "done_files went backwards: {counts:?}");
+        }
+        assert!(counts.contains(&1), "expected 1 in {counts:?}");
+        assert!(counts.contains(&2), "expected 2 in {counts:?}");
+        assert!(counts.contains(&3), "expected 3 in {counts:?}");
     }
 }
