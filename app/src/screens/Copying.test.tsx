@@ -1,7 +1,18 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { Progress } from "../api";
-import { Copying } from "./Copying";
+import { poseOf, stageOf, type Talk } from "../talk";
+import { talkLines } from "../words";
+import { Copying, type CopyingState } from "./Copying";
+
+function talkFor(state: CopyingState): Talk {
+  const stage = stageOf(state, false);
+  return {
+    stage,
+    pose: poseOf(state, stage),
+    lines: talkLines(stage, { model: null, files: 0 }),
+  };
+}
 
 const sampleProgress: Progress = {
   kind: "music",
@@ -22,18 +33,16 @@ function handlers() {
 
 describe("Copying", () => {
   it("shows Getting ready and an empty progressbar before the first event", () => {
+    const state: CopyingState = {
+      step: "copying",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      progress: null,
+      pausing: false,
+    };
     const { container } = render(
-      <Copying
-        state={{
-          step: "copying",
-          phone: { serial: "S1", model: "Pixel 8" },
-          folder: "/backup",
-          kinds: ["music"],
-          progress: null,
-          pausing: false,
-        }}
-        {...handlers()}
-      />,
+      <Copying state={state} talk={talkFor(state)} {...handlers()} />,
     );
 
     expect(
@@ -43,28 +52,26 @@ describe("Copying", () => {
     expect(bar.hasAttribute("aria-valuenow")).toBe(false);
     expect(bar.childElementCount).toBe(0);
     expect(container.querySelector("img")?.getAttribute("src")).toContain(
-      "moota-ready.svg",
+      "moota-looking.svg",
     );
   });
 
   it("shows the kind heading, mascot, progress counts, scaleX bar, time left, and Pause button", () => {
     const cb = handlers();
+    const musicState: CopyingState = {
+      step: "copying",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      progress: {
+        ...sampleProgress,
+        doneFiles: 41_000,
+        totalFiles: 58_387,
+      },
+      pausing: false,
+    };
     const { container, rerender } = render(
-      <Copying
-        state={{
-          step: "copying",
-          phone: { serial: "S1", model: "Pixel 8" },
-          folder: "/backup",
-          kinds: ["music"],
-          progress: {
-            ...sampleProgress,
-            doneFiles: 41_000,
-            totalFiles: 58_387,
-          },
-          pausing: false,
-        }}
-        {...cb}
-      />,
+      <Copying state={musicState} talk={talkFor(musicState)} {...cb} />,
     );
 
     expect(
@@ -85,22 +92,20 @@ describe("Copying", () => {
     fireEvent.click(screen.getByRole("button", { name: "Pause" }));
     expect(cb.onPause).toHaveBeenCalledTimes(1);
 
+    const pausingState: CopyingState = {
+      step: "copying",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      progress: {
+        ...sampleProgress,
+        doneFiles: 1,
+        totalFiles: 1,
+      },
+      pausing: true,
+    };
     rerender(
-      <Copying
-        state={{
-          step: "copying",
-          phone: { serial: "S1", model: "Pixel 8" },
-          folder: "/backup",
-          kinds: ["music"],
-          progress: {
-            ...sampleProgress,
-            doneFiles: 1,
-            totalFiles: 1,
-          },
-          pausing: true,
-        }}
-        {...cb}
-      />,
+      <Copying state={pausingState} talk={talkFor(pausingState)} {...cb} />,
     );
     expect(screen.getByText(/1 of 1 file/)).toBeTruthy();
     expect(
@@ -110,17 +115,15 @@ describe("Copying", () => {
 
   it("renders paused state with Carry on and Go back to the start", () => {
     const cb = handlers();
+    const pausedState: CopyingState = {
+      step: "paused",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      progress: sampleProgress,
+    };
     const { container } = render(
-      <Copying
-        state={{
-          step: "paused",
-          phone: { serial: "S1", model: "Pixel 8" },
-          folder: "/backup",
-          kinds: ["music"],
-          progress: sampleProgress,
-        }}
-        {...cb}
-      />,
+      <Copying state={pausedState} talk={talkFor(pausedState)} {...cb} />,
     );
 
     expect(
@@ -138,18 +141,16 @@ describe("Copying", () => {
 
   it("renders unplugged state and updates wording for unauthorized and offline", () => {
     const cb = handlers();
+    const unpluggedState: CopyingState = {
+      step: "unplugged",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      progress: sampleProgress,
+      status: null,
+    };
     const { container, rerender } = render(
-      <Copying
-        state={{
-          step: "unplugged",
-          phone: { serial: "S1", model: "Pixel 8" },
-          folder: "/backup",
-          kinds: ["music"],
-          progress: sampleProgress,
-          status: null,
-        }}
-        {...cb}
-      />,
+      <Copying state={unpluggedState} talk={talkFor(unpluggedState)} {...cb} />,
     );
 
     expect(
@@ -163,18 +164,16 @@ describe("Copying", () => {
       screen.getByRole("button", { name: "Go back to the start" }),
     ).toBeTruthy();
 
+    const allowState: CopyingState = {
+      step: "unplugged",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      progress: sampleProgress,
+      status: { state: "unauthorized" },
+    };
     rerender(
-      <Copying
-        state={{
-          step: "unplugged",
-          phone: { serial: "S1", model: "Pixel 8" },
-          folder: "/backup",
-          kinds: ["music"],
-          progress: sampleProgress,
-          status: { state: "unauthorized" },
-        }}
-        {...cb}
-      />,
+      <Copying state={allowState} talk={talkFor(allowState)} {...cb} />,
     );
     expect(
       screen.getByRole("heading", { level: 1, name: "Tap Allow on your phone" }),
@@ -185,18 +184,16 @@ describe("Copying", () => {
       ),
     ).toBeTruthy();
 
+    const offlineState: CopyingState = {
+      step: "unplugged",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      progress: sampleProgress,
+      status: { state: "offline" },
+    };
     rerender(
-      <Copying
-        state={{
-          step: "unplugged",
-          phone: { serial: "S1", model: "Pixel 8" },
-          folder: "/backup",
-          kinds: ["music"],
-          progress: sampleProgress,
-          status: { state: "offline" },
-        }}
-        {...cb}
-      />,
+      <Copying state={offlineState} talk={talkFor(offlineState)} {...cb} />,
     );
     expect(
       screen.getByRole("heading", { level: 1, name: "The cable came out" }),

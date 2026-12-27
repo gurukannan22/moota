@@ -19,12 +19,14 @@ At every stage the elephant has its own pose and says one friendly line in a spe
 | Stage | Pose | Lines |
 | --- | --- | --- |
 | Starting, no answer yet | waiting | Hello! I'm Moota. Let me look for your phone. |
+| Google's tool needed | asking | To talk to your phone, I need a small tool from Google. Shall I fetch it? |
 | Fetching Google's tool | looking | I'm fetching a small tool from Google, so I can talk to your phone. |
 | No phone | waiting | Hello! I'm Moota. Plug in your phone and I'll pack its files. / Got the cable? These steps help your phone say hello to me. |
 | Allow needed | asking | Your phone is asking about me. Tap Allow and I can start looking. |
 | Phone offline | unplugged | I can almost hear your phone. Could you plug it in again? |
 | Several phones | ready | So many phones! Which one shall I pack? |
 | Phone just connected | connected | Yay, I found your {model}! / without a model: Yay, I found your phone! |
+| Something else went wrong while connecting | oops | Something got in my way. Shall we try again? |
 | Looking through files | looking | I'm looking in every folder I can open. / Lots to see here. A full phone can take a few minutes. / I'm only looking. Nothing on your phone changes. |
 | Ready | ready | I found {files} files. Shall I pack them up? |
 | Ready, nothing found | oops | I looked, but I found no files to pack. |
@@ -38,12 +40,13 @@ At every stage the elephant has its own pose and says one friendly line in a spe
 | Pausing | keep the current pose | Just finishing what's in my hands. |
 | Paused | paused | A little nap. Wake me when you want to carry on. |
 | Cable came out | unplugged | Oops, the cable came out. Plug it in and I'll carry on from here. |
+| Allow needed again during a backup | asking | Your phone is asking about me again. Tap Allow and I'll carry on. |
 | Finished, clean, every kind | done | All packed! I copied and checked every file I found. |
-| Finished, some left | ready | Nearly everything is packed. Have a look at what I couldn't bring. |
+| Finished, some left | ready | Packing is done, but some things stayed behind. Have a look below. |
 | Finished, nothing new | done | Nothing new to pack. Your backup is up to date. |
 | Did not finish | oops | I didn't get to the end. Start again and I'll skip what I already have. |
 | Could not look through the phone | oops | I got stuck while looking through your phone. Shall we try again? |
-| Backup stopped by a problem | oops | Something stopped me. What I already copied is still here. |
+| Backup stopped by a problem | oops | Something stopped me. Try again and I'll carry on from there. |
 
 "Phone just connected" is shown for 1.6 seconds while the scan is already running. It must not delay the scan. If the scan ends sooner, go straight to the next stage.
 

@@ -1,7 +1,21 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { Destination, Kind, ScanResult } from "../api";
+import type { Talk } from "../talk";
+import { TALK, talkLines } from "../words";
 import { Ready } from "./Ready";
+
+const readyTalk: Talk = {
+  stage: "ready",
+  pose: "ready",
+  lines: talkLines("ready", { model: "Pixel 8", files: 12 }),
+};
+
+const emptyTalk: Talk = {
+  stage: "nothingFound",
+  pose: "oops",
+  lines: TALK.nothingFound.lines,
+};
 
 const baseScan: ScanResult = {
   phone: { serial: "S1", model: "Pixel 8" },
@@ -44,6 +58,7 @@ describe("Ready", () => {
         destination={baseDestination}
         selected={["photos", "videos"]}
         error={null}
+        talk={readyTalk}
         {...handlers}
       />,
     );
@@ -103,6 +118,7 @@ describe("Ready", () => {
         destination={baseDestination}
         selected={["photos", "videos"]}
         error={null}
+        talk={readyTalk}
         {...readyHandlers()}
       />,
     );
@@ -123,6 +139,7 @@ describe("Ready", () => {
         destination={{ ...baseDestination, lastBackup: null }}
         selected={["photos"]}
         error={null}
+        talk={readyTalk}
         {...readyHandlers()}
       />,
     );
@@ -153,6 +170,7 @@ describe("Ready", () => {
         destination={baseDestination}
         selected={[]}
         error={null}
+        talk={emptyTalk}
         {...readyHandlers()}
       />,
     );
@@ -184,6 +202,7 @@ describe("Ready", () => {
         destination={baseDestination}
         selected={[]}
         error={null}
+        talk={emptyTalk}
         {...readyHandlers()}
       />,
     );
@@ -204,6 +223,7 @@ describe("Ready", () => {
         destination={{ ...baseDestination, freeBytes: 1_000_000 }}
         selected={["photos", "videos"]}
         error={null}
+        talk={readyTalk}
         {...readyHandlers()}
       />,
     );
@@ -226,6 +246,7 @@ describe("Ready", () => {
         destination={baseDestination}
         selected={[]}
         error={null}
+        talk={readyTalk}
         {...readyHandlers()}
       />,
     );
@@ -247,6 +268,7 @@ describe("Ready", () => {
         destination={baseDestination}
         selected={["photos", "videos"]}
         error={{ code: "badInput", message: "Choose a folder, not a file." }}
+        talk={readyTalk}
         {...readyHandlers()}
       />,
     );

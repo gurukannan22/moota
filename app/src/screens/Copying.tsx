@@ -1,6 +1,8 @@
 import type { FlowState } from "../flow";
+import { Bubble } from "../parts/Bubble";
 import { Button } from "../parts/Button";
 import { Trip } from "../parts/Trip";
+import type { Talk } from "../talk";
 import {
   copyingWords,
   formatBytes,
@@ -17,6 +19,7 @@ export type CopyingState = Extract<
 
 export interface CopyingProps {
   state: CopyingState;
+  talk: Talk;
   onPause: () => void;
   onResume: () => void;
   onStartOver: () => void;
@@ -24,6 +27,7 @@ export interface CopyingProps {
 
 export function Copying({
   state,
+  talk,
   onPause,
   onResume,
   onStartOver,
@@ -39,9 +43,12 @@ export function Copying({
       <section className={styles.screen}>
         <div className={styles.body}>
           <div className={styles.center}>
+            <div className={styles.bubbleWrap}>
+              <Bubble stage={talk.stage} lines={talk.lines} tail="down" />
+            </div>
             <Trip
               mode="paused"
-              pose="paused"
+              pose={talk.pose}
               label="Backup progress"
               value={pct}
             />
@@ -99,9 +106,12 @@ export function Copying({
       <section className={styles.screen}>
         <div className={styles.body}>
           <div className={styles.center}>
+            <div className={styles.bubbleWrap}>
+              <Bubble stage={talk.stage} lines={talk.lines} tail="down" />
+            </div>
             <Trip
               mode="unplugged"
-              pose="unplugged"
+              pose={talk.pose}
               label="Backup progress"
               value={pct}
             />
@@ -136,9 +146,12 @@ export function Copying({
     <section className={styles.screen}>
       <div className={styles.body}>
         <div className={styles.center}>
+          <div className={styles.bubbleWrap}>
+            <Bubble stage={talk.stage} lines={talk.lines} tail="down" />
+          </div>
           <Trip
             mode={progress !== null ? "running" : "preparing"}
-            pose={progress !== null ? progress.kind : "ready"}
+            pose={talk.pose}
             label={heading}
             value={pct}
           />

@@ -1,6 +1,20 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import type { Talk } from "../talk";
+import { TALK, talkLines } from "../words";
 import { Connect } from "./Connect";
+
+function makeTalk(
+  stage: Talk["stage"],
+  model: string | null = "Pixel 8",
+): Talk {
+  const entry = TALK[stage];
+  return {
+    stage,
+    pose: entry.pose === "keep" ? "looking" : entry.pose,
+    lines: talkLines(stage, { model, files: 0 }),
+  };
+}
 
 function connectHandlers() {
   return {
@@ -19,6 +33,7 @@ describe("Connect", () => {
         status={null}
         error={null}
         download={null}
+        talk={makeTalk("starting")}
         {...connectHandlers()}
       />,
     );
@@ -37,6 +52,7 @@ describe("Connect", () => {
         status={{ state: "noPhone" }}
         error={null}
         download={null}
+        talk={makeTalk("noPhone")}
         {...connectHandlers()}
       />,
     );
@@ -56,6 +72,7 @@ describe("Connect", () => {
         status={{ state: "unauthorized" }}
         error={null}
         download={null}
+        talk={makeTalk("allow")}
         {...connectHandlers()}
       />,
     );
@@ -75,6 +92,7 @@ describe("Connect", () => {
         status={{ state: "offline" }}
         error={null}
         download={null}
+        talk={makeTalk("offline")}
         {...connectHandlers()}
       />,
     );
@@ -98,6 +116,7 @@ describe("Connect", () => {
         }}
         error={null}
         download={null}
+        talk={makeTalk("several")}
         {...handlers}
       />,
     );
@@ -124,6 +143,7 @@ describe("Connect", () => {
         status={{ state: "noTool" }}
         error={null}
         download={null}
+        talk={makeTalk("toolNeeded")}
         {...handlers}
       />,
     );
@@ -143,6 +163,7 @@ describe("Connect", () => {
         status={{ state: "noTool" }}
         error={null}
         download={{ doneBytes: 512, totalBytes: null }}
+        talk={makeTalk("fetchingTool")}
         {...handlers}
       />,
     );
@@ -160,6 +181,7 @@ describe("Connect", () => {
         status={{ state: "noTool" }}
         error={null}
         download={{ doneBytes: 500_000, totalBytes: 1_000_000 }}
+        talk={makeTalk("fetchingTool")}
         {...handlers}
       />,
     );
@@ -179,16 +201,22 @@ describe("Connect", () => {
       <Connect
         step="connect"
         status={null}
-        error={{ code: "failed", message: "Could not start phone lookup." }}
+        error={{
+          code: "failed",
+          during: "status",
+          message: "Could not start phone lookup.",
+        }}
         download={null}
+        talk={makeTalk("connectProblem")}
         {...handlers}
       />,
     );
 
     expect(screen.queryByText("Looking for a phone")).toBeNull();
-    expect(screen.getByRole("alert").textContent).toContain(
-      "Could not start phone lookup.",
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Moota could not check for your phone.",
     );
+    expect(screen.getByText("Could not start phone lookup.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(handlers.onTryAgain).toHaveBeenCalledTimes(1);
   });
@@ -199,20 +227,30 @@ describe("Connect", () => {
       <Connect
         step="connect"
         status={{ state: "ready", phone: { serial: "S1", model: "Pixel 8" } }}
-        error={{ code: "failed", message: "Could not reach the phone." }}
+        error={{
+          code: "failed",
+          during: "scan",
+          message: "Could not reach the phone.",
+        }}
         download={null}
+        talk={makeTalk("scanProblem")}
         {...handlers}
       />,
     );
 
-    expect(screen.getByRole("alert").textContent).toContain(
-      "Could not reach the phone.",
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Moota could not finish looking through your phone.",
     );
+    expect(screen.getByText("Could not reach the phone.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(handlers.onTryAgain).toHaveBeenCalledTimes(1);
 
     rerender(
-      <Connect step="scanning" phone={{ serial: "S1", model: "Pixel 8" }} />,
+      <Connect
+        step="scanning"
+        phone={{ serial: "S1", model: "Pixel 8" }}
+        talk={makeTalk("looking")}
+      />,
     );
     expect(
       screen.getByRole("heading", {
@@ -231,6 +269,7 @@ describe("Connect", () => {
         status={{ state: "noTool" }}
         error={null}
         download={null}
+        talk={makeTalk("toolNeeded")}
         {...connectHandlers()}
       />,
     );

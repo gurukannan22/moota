@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { BackupReport } from "../api";
+import { Bubble } from "../parts/Bubble";
 import { Button } from "../parts/Button";
 import { Mascot } from "../parts/Mascot";
+import type { Talk } from "../talk";
 import {
   formatBytes,
   formatCount,
@@ -16,6 +18,7 @@ const NUMBER_FORMAT = new Intl.NumberFormat("en");
 
 export interface FinishedProps {
   report: BackupReport;
+  talk: Talk;
   onOpenFolder: () => Promise<string | null>;
   onStartOver: () => void;
 }
@@ -69,7 +72,12 @@ function ReportGroup<T>({
   );
 }
 
-export function Finished({ report, onOpenFolder, onStartOver }: FinishedProps) {
+export function Finished({
+  report,
+  talk,
+  onOpenFolder,
+  onStartOver,
+}: FinishedProps) {
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -81,12 +89,6 @@ export function Finished({ report, onOpenFolder, onStartOver }: FinishedProps) {
     };
   }, []);
 
-  const hasProblems =
-    report.failed.length > 0 ||
-    report.refused.length > 0 ||
-    report.skipped.length > 0 ||
-    report.leftOut.length > 0;
-  const isClean = report.finished && !hasProblems;
   const heading = finishedHeading(report);
   const nothingNew =
     report.finished &&
@@ -124,7 +126,7 @@ export function Finished({ report, onOpenFolder, onStartOver }: FinishedProps) {
     <section className={styles.screen}>
       <div className={styles.body}>
         <div className={styles.header}>
-          <Mascot pose={isClean ? "done" : "ready"} />
+          <Mascot pose={talk.pose} />
           <div className={styles.headerText}>
             <h1 tabIndex={-1}>{heading}</h1>
             {!report.finished ? (
@@ -133,6 +135,9 @@ export function Finished({ report, onOpenFolder, onStartOver }: FinishedProps) {
                 copied twice.
               </p>
             ) : null}
+            <div className={styles.bubbleWrap}>
+              <Bubble stage={talk.stage} lines={talk.lines} tail="left" />
+            </div>
           </div>
         </div>
 

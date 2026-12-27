@@ -189,6 +189,28 @@ describe("reduceFlow", () => {
       ready,
     );
   });
+
+  it("tags connect errors with where they came from", () => {
+    const err: AppError = { code: "failed", message: "boom" };
+    expect(
+      reduceFlow(initialFlowState, { type: "connectError", error: err }),
+    ).toMatchObject({ error: { ...err, during: "status" } });
+
+    const downloading = reduceFlow(initialFlowState, {
+      type: "downloadStarted",
+    });
+    expect(
+      reduceFlow(downloading, { type: "downloadEnded", error: err }),
+    ).toMatchObject({ error: { ...err, during: "download" } });
+
+    const scanning = reduceFlow(initialFlowState, {
+      type: "scanStarted",
+      phone: phoneA,
+    });
+    expect(
+      reduceFlow(scanning, { type: "scanFailed", error: err }),
+    ).toMatchObject({ error: { ...err, during: "scan" } });
+  });
 });
 
 describe("useBackupFlow", () => {
@@ -286,7 +308,7 @@ describe("useBackupFlow", () => {
     await flushMicrotasks();
     expect(result.current.state).toMatchObject({
       step: "connect",
-      error: failErr,
+      error: { ...failErr, during: "scan" },
     });
     expect(harness.scanPhone).toHaveBeenCalledTimes(1);
     // A2: must NOT poll immediately after the failed scan.
@@ -306,7 +328,7 @@ describe("useBackupFlow", () => {
     // A6: scan error stays while the same phone is still connected.
     expect(result.current.state).toMatchObject({
       step: "connect",
-      error: failErr,
+      error: { ...failErr, during: "scan" },
     });
 
     // Unplugging clears both the error and the block.
@@ -674,7 +696,7 @@ describe("useBackupFlow", () => {
     await flushMicrotasks();
     expect(result.current.state).toMatchObject({
       step: "connect",
-      error: pollErr,
+      error: { ...pollErr, during: "status" },
       download: { doneBytes: 50, totalBytes: 100 },
     });
 
@@ -821,7 +843,7 @@ describe("useBackupFlow", () => {
     expect(result.current.state).toMatchObject({
       step: "connect",
       status: null,
-      error: initialErr,
+      error: { ...initialErr, during: "status" },
     });
 
     // First tryAgain clears the error and asks immediately without waiting 1.5s.

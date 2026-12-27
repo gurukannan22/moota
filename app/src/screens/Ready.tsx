@@ -6,9 +6,13 @@ import type {
   PhoneInfo,
   ScanResult,
 } from "../api";
+import { Bubble } from "../parts/Bubble";
 import { Button } from "../parts/Button";
+import { ErrorNote } from "../parts/ErrorNote";
 import { Mascot } from "../parts/Mascot";
+import type { Talk } from "../talk";
 import {
+  errorWords,
   formatBytes,
   formatCount,
   formatWhen,
@@ -23,6 +27,7 @@ export interface ReadyProps {
   destination: Destination;
   selected: Kind[];
   error: AppError | null;
+  talk: Talk;
   onToggleKind: (kind: Kind) => void;
   onChooseFolder: () => void;
   onStartBackup: () => void;
@@ -50,6 +55,7 @@ export function Ready({
   destination,
   selected,
   error,
+  talk,
   onToggleKind,
   onChooseFolder,
   onStartBackup,
@@ -77,7 +83,7 @@ export function Ready({
     <section className={styles.screen}>
       <div className={styles.body}>
         <div className={styles.header}>
-          <Mascot pose="ready" />
+          <Mascot pose={talk.pose} />
           <div className={styles.headerText}>
             <h1 tabIndex={-1} className={styles.heading}>
               {headingText}
@@ -86,6 +92,9 @@ export function Ready({
               {formatCount(scan.files, "file", "files")} found (
               {formatBytes(scan.bytes)})
             </p>
+            <div className={styles.bubbleWrap}>
+              <Bubble stage={talk.stage} lines={talk.lines} tail="left" />
+            </div>
           </div>
         </div>
 
@@ -139,9 +148,7 @@ export function Ready({
         </div>
 
         {error !== null ? (
-          <p className={styles.errorText} role="alert">
-            {error.message}
-          </p>
+          <ErrorNote {...errorWords(error, "ready")} />
         ) : null}
 
         {scan.skipped.length > 0 ? (

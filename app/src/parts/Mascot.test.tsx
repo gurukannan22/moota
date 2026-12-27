@@ -3,10 +3,15 @@ import { describe, expect, it } from "vitest";
 import { Mascot, type MascotPose } from "./Mascot";
 
 const ALL_POSES: readonly MascotPose[] = [
+  "waiting",
+  "asking",
+  "connected",
+  "looking",
   "ready",
   "paused",
   "unplugged",
   "done",
+  "oops",
   "photos",
   "videos",
   "music",

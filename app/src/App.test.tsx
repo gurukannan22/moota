@@ -140,6 +140,33 @@ const cleanReport: BackupReport = {
   folder: "/Users/me/Moota/Pixel 8",
 };
 
+function liveStatusRegion(): HTMLElement {
+  const region = screen
+    .getAllByRole("status")
+    .find((el) => el.getAttribute("data-testid") !== "moota-says");
+  if (!region) {
+    throw new Error("Missing app status live region");
+  }
+  return region;
+}
+
+function expectOneMascotAndBubble(container: HTMLElement) {
+  const imgs = container.querySelectorAll("img");
+  expect(imgs.length).toBe(1);
+  expect(imgs[0].parentElement).not.toBeNull();
+  expect(container.querySelectorAll('[data-current="true"]').length).toBe(1);
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
 describe("App", () => {
   it("walks connect, ready, copying, unplugged, copying, finished and moves focus on step changes", async () => {
     vi.useFakeTimers();
@@ -216,7 +243,7 @@ describe("App", () => {
         secondsLeft: 20,
       });
     });
-    const liveRegion = screen.getByRole("status");
+    const liveRegion = liveStatusRegion();
     const liveAt41 = liveRegion.textContent;
     expect(liveAt41).toBe("40 percent done");
 
@@ -277,6 +304,7 @@ describe("App", () => {
       name: "Your files are backed up",
     });
     expect(document.activeElement).toBe(finishedHeading);
+    expectOneMascotAndBubble(container);
     fireEvent.click(screen.getByRole("button", { name: "Open backup folder" }));
     expect(fake.api.openBackupFolder).toHaveBeenCalledTimes(1);
     await act(async () => {
@@ -294,9 +322,7 @@ describe("App", () => {
     const first = render(<App api={fake.api} />);
 
     await screen.findByRole("heading", { name: "Tap Allow on your phone" });
-    expect(screen.getByRole("status").textContent).toBe(
-      "Tap Allow on your phone",
-    );
+    expect(liveStatusRegion().textContent).toBe("Tap Allow on your phone");
     first.unmount();
 
     const downloadDeferred = createDeferred<void>();
@@ -311,9 +337,7 @@ describe("App", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Download from Google" }),
     );
-    expect(screen.getByRole("status").textContent).toBe(
-      "Downloading Google's tool",
-    );
+    expect(liveStatusRegion().textContent).toBe("Downloading Google's tool");
     second.unmount();
   });
 
@@ -378,5 +402,215 @@ describe("App", () => {
     await waitFor(() => {
       expect(stopAndClose).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("calls scanPhone while connected shows, moves to looking at 1,600 ms, and keeps moota-says on line 1", async () => {
+    vi.useFakeTimers();
+    const scanDeferred = createDeferred<ScanResult>();
+    const scanPhone = vi.fn<Api["scanPhone"]>(() => scanDeferred.promise);
+    const fake = createFakeApi({
+      phoneStatus: vi.fn<Api["phoneStatus"]>(() =>
+        Promise.resolve({
+          state: "ready",
+          phone: { serial: "SER1", model: "Pixel 8" },
+        }),
+      ),
+      scanPhone,
+      suggestFolder: vi.fn<Api["suggestFolder"]>(() =>
+        Promise.resolve(sampleDestination),
+      ),
+    });
+
+    const { container } = render(<App api={fake.api} />);
+    await flushMicrotasks();
+
+    // scanPhone is called right away while the connected line shows.
+    expect(scanPhone).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-current="true"]')?.textContent).toBe(
+      "Yay, I found your Pixel 8!",
+    );
+    expect(screen.getByTestId("moota-says").textContent).toBe(
+      "Yay, I found your Pixel 8!",
+    );
+    expectOneMascotAndBubble(container);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1599);
+    });
+    expect(container.querySelector('[data-current="true"]')?.textContent).toBe(
+      "Yay, I found your Pixel 8!",
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(container.querySelector('[data-current="true"]')?.textContent).toBe(
+      "I'm looking in every folder I can open.",
+    );
+    expect(screen.getByTestId("moota-says").textContent).toBe(
+      "I'm looking in every folder I can open.",
+    );
+
+    // After 7 seconds the bubble moves to line 2, while moota-says stays on line 1.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7000);
+    });
+    expect(container.querySelector('[data-current="true"]')?.textContent).toBe(
+      "Lots to see here. A full phone can take a few minutes.",
+    );
+    expect(screen.getByTestId("moota-says").textContent).toBe(
+      "I'm looking in every folder I can open.",
+    );
+  });
+
+  it("goes straight to Ready when scan ends after 200 ms with nothing changing at 1,600 ms", async () => {
+    vi.useFakeTimers();
+    const scanDeferred = createDeferred<ScanResult>();
+    const fake = createFakeApi({
+      phoneStatus: vi.fn<Api["phoneStatus"]>(() =>
+        Promise.resolve({
+          state: "ready",
+          phone: { serial: "SER1", model: "Pixel 8" },
+        }),
+      ),
+      scanPhone: vi.fn<Api["scanPhone"]>(() => scanDeferred.promise),
+      suggestFolder: vi.fn<Api["suggestFolder"]>(() =>
+        Promise.resolve(sampleDestination),
+      ),
+    });
+
+    const { container } = render(<App api={fake.api} />);
+    await flushMicrotasks();
+
+    expect(container.querySelector('[data-current="true"]')?.textContent).toBe(
+      "Yay, I found your Pixel 8!",
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+      scanDeferred.resolve(sampleScan);
+    });
+    await flushMicrotasks();
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Ready to back up Pixel 8" }),
+    ).toBeTruthy();
+    expect(container.querySelector('[data-current="true"]')?.textContent).toBe(
+      "I found 10 files. Shall I pack them up?",
+    );
+    expectOneMascotAndBubble(container);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Ready to back up Pixel 8" }),
+    ).toBeTruthy();
+    expect(container.querySelector('[data-current="true"]')?.textContent).toBe(
+      "I found 10 files. Shall I pack them up?",
+    );
+  });
+
+  it("renders exactly one elephant and one bubble on every screen and shows scan error details", async () => {
+    vi.useFakeTimers();
+    const backup1 = createDeferred<BackupReport>();
+    const backup2 = createDeferred<BackupReport>();
+    const backup3 = createDeferred<BackupReport>();
+    let backupCall = 0;
+
+    const fake = createFakeApi({
+      phoneStatus: vi.fn<Api["phoneStatus"]>(() =>
+        Promise.resolve({
+          state: "ready",
+          phone: { serial: "SER1", model: "Pixel 8" },
+        }),
+      ),
+      scanPhone: vi.fn<Api["scanPhone"]>(() => Promise.resolve(sampleScan)),
+      suggestFolder: vi.fn<Api["suggestFolder"]>(() =>
+        Promise.resolve(sampleDestination),
+      ),
+      startBackup: vi.fn<Api["startBackup"]>(() => {
+        backupCall += 1;
+        if (backupCall === 1) {
+          return backup1.promise;
+        }
+        if (backupCall === 2) {
+          return backup2.promise;
+        }
+        return backup3.promise;
+      }),
+    });
+
+    const { container, unmount } = render(<App api={fake.api} />);
+    // Connect
+    expectOneMascotAndBubble(container);
+
+    await flushMicrotasks();
+    // Ready
+    expect(
+      screen.getByRole("heading", { name: "Ready to back up Pixel 8" }),
+    ).toBeTruthy();
+    expectOneMascotAndBubble(container);
+
+    // Copying
+    fireEvent.click(screen.getByRole("button", { name: "Back up everything" }));
+    expectOneMascotAndBubble(container);
+
+    // Paused
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await act(async () => {
+      backup1.reject({ code: "stopped", message: "Stopped." });
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("heading", { name: "Paused" })).toBeTruthy();
+    expectOneMascotAndBubble(container);
+
+    // Resume -> copying -> unplugged
+    fireEvent.click(screen.getByRole("button", { name: "Carry on" }));
+    await act(async () => {
+      backup2.reject({ code: "unplugged", message: "Cable came out." });
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("heading", { name: "The cable came out" }),
+    ).toBeTruthy();
+    expectOneMascotAndBubble(container);
+
+    // Reconnect -> copying -> problem
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    await act(async () => {
+      backup3.reject({ code: "failed", message: "Disk full" });
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("heading", { name: "The backup stopped" }),
+    ).toBeTruthy();
+    expectOneMascotAndBubble(container);
+    unmount();
+
+    // Failed scan screen
+    const techError = "exit status 126: find: exec stat: Argument list too long";
+    const failScanFake = createFakeApi({
+      phoneStatus: vi.fn<Api["phoneStatus"]>(() =>
+        Promise.resolve({
+          state: "ready",
+          phone: { serial: "SER1", model: "Pixel 8" },
+        }),
+      ),
+      scanPhone: vi.fn<Api["scanPhone"]>(() =>
+        Promise.reject(Object.assign(new Error(techError), { code: "failed" })),
+      ),
+    });
+
+    const failed = render(<App api={failScanFake.api} />);
+    await flushMicrotasks();
+    expectOneMascotAndBubble(failed.container);
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Moota could not finish looking through your phone.",
+    );
+    expect(screen.getByText("Show details")).toBeTruthy();
+    expect(screen.getByText(techError)).toBeTruthy();
   });
 });
