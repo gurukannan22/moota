@@ -79,6 +79,12 @@ shell call is slow. Android shows the shell only received and sent messages: dra
 messages and picture messages not yet downloaded are hidden and cannot be detected, so the screens
 must say they are not included.
 
+Contacts: Android's built-in vCard export swallows errors and can end early while looking complete,
+so Moota reads `content://com.android.contacts/{contacts,data,groups}` directly with
+`content::read_table` (never requesting `data15`, which prints as `BLOB`) and formats vCard 3.0
+itself with proper escaping, UTF-8-safe 75-byte line folding, and per-photo streaming through
+`display_photo/<file_id>` with fallback to `data/<data_id>`.
+
 ### Restore
 
 | Kind | How |
