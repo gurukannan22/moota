@@ -546,12 +546,12 @@ fn handle_checksums(stream: &mut TcpStream, shared: &Shared, paths: &[Vec<u8>]) 
     if !stdout.is_empty() {
         send_shell_packet(stream, 1, &stdout)?;
     }
-    send_shell_packet(stream, 3, &[0])?;
-    stream.flush()?;
+    // Set before the exit status, so the engine cannot finish the batch before it sees the stop.
     if let Some(flag) = stop_after_checksum {
         flag.store(true, Ordering::SeqCst);
     }
-    Ok(())
+    send_shell_packet(stream, 3, &[0])?;
+    stream.flush()
 }
 
 fn hex_nibble(value: u8) -> u8 {
