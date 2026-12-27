@@ -1,10 +1,18 @@
 use crate::errors::AppError;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    Ask,
+    Leave,
+}
 
 struct SlotState {
     active: Option<Arc<AtomicBool>>,
     closing: bool,
+    last_backup_folder: Option<PathBuf>,
 }
 
 struct JobInner {
@@ -30,6 +38,7 @@ impl JobState {
             slot: Mutex::new(SlotState {
                 active: None,
                 closing: false,
+                last_backup_folder: None,
             }),
             finished: Condvar::new(),
             server_start_lock: Mutex::new(()),
@@ -97,6 +106,29 @@ impl JobState {
     pub fn is_exit_allowed(&self) -> bool {
         self.0.allow_exit.load(Ordering::SeqCst)
     }
+
+    /// Decides whether closing or quitting should ask first or leave immediately.
+    pub fn close_action(&self) -> CloseAction {
+        if self.is_running() && !self.is_exit_allowed() {
+            CloseAction::Ask
+        } else {
+            CloseAction::Leave
+        }
+    }
+
+    pub fn set_last_backup_folder(&self, folder: PathBuf) {
+        let mut slot = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.last_backup_folder = Some(folder);
+    }
+
+    pub fn last_backup_folder(&self) -> Option<PathBuf> {
+        self.0
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_backup_folder
+            .clone()
+    }
 }
 
 /// Frees the job slot on every exit path, including a panic.
@@ -149,6 +181,22 @@ mod tests {
         let state = JobState::new();
         state.stop();
         assert!(!state.is_running());
+    }
+
+    #[test]
+    fn close_action_asks_only_while_job_runs_and_exit_is_not_allowed() {
+        let state = JobState::new();
+        assert_eq!(state.close_action(), CloseAction::Leave);
+
+        let guard = state.try_start().unwrap();
+        assert_eq!(state.close_action(), CloseAction::Ask);
+
+        state.0.allow_exit.store(true, Ordering::SeqCst);
+        assert_eq!(state.close_action(), CloseAction::Leave);
+
+        state.0.allow_exit.store(false, Ordering::SeqCst);
+        drop(guard);
+        assert_eq!(state.close_action(), CloseAction::Leave);
     }
 
     #[test]

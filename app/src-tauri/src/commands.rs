@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -326,6 +327,8 @@ fn start_backup_using<A>(
         },
     )
     .map_err(|err| AppError::from_chain(err.chain(), format!("{err:#}")))?;
+    // Remember the folder whenever a report comes back, including finished: false.
+    jobs.set_last_backup_folder(folder_path.to_path_buf());
     Ok(BackupReport {
         report,
         folder: folder.to_string(),
@@ -506,6 +509,39 @@ pub async fn check_folder(folder: String) -> Result<Destination, AppError> {
     tauri::async_runtime::spawn_blocking(move || check_folder_with(&folder))
         .await
         .map_err(|_| AppError::failed("Could not check that folder. Try again."))?
+}
+
+pub fn open_backup_folder_with(
+    folder: Option<&Path>,
+    open: impl FnOnce(&Path) -> Result<(), ()>,
+) -> Result<(), AppError> {
+    let Some(path) = folder else {
+        return Err(AppError::bad_input(
+            "There is no finished backup to open yet.",
+        ));
+    };
+    if !path.is_dir() {
+        return Err(AppError::failed(
+            "The backup folder is not there any more. Is the drive connected?",
+        ));
+    }
+    open(path).map_err(|()| AppError::failed("Could not open the folder."))
+}
+
+#[tauri::command]
+pub async fn open_backup_folder(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, JobState>,
+) -> Result<(), AppError> {
+    let folder = state.last_backup_folder();
+    tauri::async_runtime::spawn_blocking(move || {
+        open_backup_folder_with(folder.as_deref(), |path| {
+            let text = path.to_str().ok_or(())?;
+            app.opener().open_path(text, None::<&str>).map_err(|_| ())
+        })
+    })
+    .await
+    .map_err(|_| AppError::failed("Could not open the folder."))?
 }
 
 #[tauri::command]
@@ -1173,6 +1209,136 @@ mod tests {
         assert!(report.report.finished);
         assert_eq!(report.report.copied, 1);
         assert!(!jobs.is_running());
+    }
+
+    #[test]
+    fn open_backup_folder_opens_exact_folder_and_refuses_bad_states_without_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("backup-one");
+        std::fs::create_dir(&existing).unwrap();
+
+        // Opens exactly the remembered folder, once.
+        let mut opened = Vec::new();
+        open_backup_folder_with(Some(&existing), |path| {
+            opened.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(opened, vec![existing.clone()]);
+
+        // Nothing remembered.
+        let mut called = false;
+        let err = open_backup_folder_with(None, |_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput);
+        assert_eq!(err.message, "There is no finished backup to open yet.");
+        assert!(!called);
+
+        // Folder deleted.
+        let missing = dir.path().join("gone-backup");
+        let mut called = false;
+        let err = open_backup_folder_with(Some(&missing), |_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Failed);
+        assert_eq!(
+            err.message,
+            "The backup folder is not there any more. Is the drive connected?"
+        );
+        assert!(!err.message.contains("gone-backup"));
+        assert!(!called);
+
+        // File in place of the folder.
+        let file = dir.path().join("file-not-folder");
+        std::fs::write(&file, b"x").unwrap();
+        let mut called = false;
+        let err = open_backup_folder_with(Some(&file), |_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Failed);
+        assert_eq!(
+            err.message,
+            "The backup folder is not there any more. Is the drive connected?"
+        );
+        assert!(!err.message.contains("file-not-folder"));
+        assert!(!called);
+
+        // Opener failure does not include the path.
+        let err = open_backup_folder_with(Some(&existing), |_| Err(())).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Failed);
+        assert_eq!(err.message, "Could not open the folder.");
+        assert!(!err.message.contains("backup-one"));
+    }
+
+    #[test]
+    fn start_backup_remembers_folder_keeps_it_on_error_and_replaces_on_next_report() {
+        let phone = FakePhone::start();
+        phone.put(b"/storage/emulated/0/a.jpg", b"one", 1_700_000_001);
+        let server = Server::new(phone.addr());
+        let jobs = JobState::new();
+        assert_eq!(jobs.last_backup_folder(), None);
+
+        let first_dir = tempfile::tempdir().unwrap();
+        let first_folder = backup_folder(&first_dir);
+        let report = start_backup_with(
+            &server,
+            &jobs,
+            phone.serial(),
+            &first_folder,
+            &Kind::ALL,
+            |_| {},
+        )
+        .unwrap();
+        assert!(report.report.finished);
+        assert_eq!(
+            jobs.last_backup_folder(),
+            Some(first_dir.path().to_path_buf())
+        );
+
+        // A failed backup must leave the earlier folder remembered.
+        let fail_dir = tempfile::tempdir().unwrap();
+        let fail_folder = backup_folder(&fail_dir);
+        phone.set_drop_halfway(Some(b"/storage/emulated/0/a.jpg"));
+        let err = start_backup_with(
+            &server,
+            &jobs,
+            phone.serial(),
+            &fail_folder,
+            &Kind::ALL,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unplugged);
+        assert_eq!(
+            jobs.last_backup_folder(),
+            Some(first_dir.path().to_path_buf())
+        );
+
+        // A second backup returning a report replaces the remembered folder.
+        phone.set_drop_halfway(None);
+        let second_dir = tempfile::tempdir().unwrap();
+        let second_folder = backup_folder(&second_dir);
+        let second = start_backup_with(
+            &server,
+            &jobs,
+            phone.serial(),
+            &second_folder,
+            &Kind::ALL,
+            |_| {},
+        )
+        .unwrap();
+        assert!(second.report.finished);
+        assert_eq!(
+            jobs.last_backup_folder(),
+            Some(second_dir.path().to_path_buf())
+        );
     }
 
     #[test]

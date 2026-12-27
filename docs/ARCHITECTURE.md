@@ -111,6 +111,7 @@ from Rust only (no dialog permissions are granted to the web page).
 | `suggest_folder(serial, model)` | `Destination` under `<home>/Moota/<model>` without creating it |
 | `choose_folder` | Folder path from the system picker, or `null` when cancelled |
 | `check_folder(folder)` | `Destination` for the chosen folder |
+| `open_backup_folder` | Opens the folder of the last backup from this run |
 | `stop_and_close` | Stops the running job, waits for it to finish, then closes the app |
 | `list_backups`, `open_backup(folder)` | Backups found, and one backup's contents |
 | `browse(folder, kind, search, page)` | One page of items |
@@ -121,9 +122,12 @@ from Rust only (no dialog permissions are granted to the web page).
 
 Long jobs send a `progress` event at most ten times a second:
 `{ kind, doneFiles, totalFiles, doneBytes, totalBytes, secondsLeft }`. Tool downloads send
-`tool-progress` events: `{ doneBytes, totalBytes }`. Only one job runs at a time. Closing the
-window or quitting during a job holds the close back, emits `close-asked`, and waits for
-`stop_and_close` to stop it safely.
+`tool-progress` events: `{ doneBytes, totalBytes }`. Only one job runs at a time. Closing the window
+or choosing Quit (Cmd+Q) during a job holds the close back, emits `close-asked`, and waits for
+`stop_and_close` to stop it safely. On macOS the Quit menu item is a custom item so it goes through
+the same check (the predefined Quit item calls terminate directly and bypasses `ExitRequested`);
+quitting from the Dock or logging out still ends the app at once, which is safe because a copy only
+counts after it is checked and moved into place.
 
 ## Screens
 
