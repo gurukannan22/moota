@@ -163,7 +163,7 @@ fn save_messages(
 
     let personal_dir = folder.join(PERSONAL_DIR);
     let index_path = personal_dir.join(ATTACHMENTS_INDEX);
-    let mut index = read_attachment_index(&index_path)?;
+    let index = read_attachment_index(&index_path)?;
     let mut index_file: Option<File> = None;
 
     for msg in &mut data.items {
@@ -219,7 +219,6 @@ fn save_messages(
                         file: rel.clone(),
                     };
                     append_attachment_record(&mut index_file, &personal_dir, &index_path, &record)?;
-                    index.insert(key, rel.clone());
                     att.file = Some(rel);
                     saved_attachments += 1;
                 }
@@ -1837,6 +1836,77 @@ mod tests {
     }
 
     #[test]
+    fn index_entry_pointing_outside_the_attachments_is_never_used() {
+        // The file named here exists and has the right hash, so only the path check refuses it.
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("Personal");
+        fs::create_dir_all(personal.join("attachments")).unwrap();
+        let hash = sha256_hex(b"outside");
+        fs::write(personal.join(format!("{hash}.png")), b"outside").unwrap();
+        let rel = format!("attachments/../{hash}.png");
+        let line = format!(
+            "{{\"message\":1,\"date\":2,\"part\":3,\"contentType\":\"image/png\",\"name\":null,\"file\":\"{rel}\"}}\n"
+        );
+        fs::write(personal.join(ATTACHMENTS_INDEX), line).unwrap();
+        let index = read_attachment_index(&personal.join(ATTACHMENTS_INDEX)).unwrap();
+        assert!(index.is_empty());
+
+        let key = AttachmentKey {
+            message: 1,
+            date: serde_json::from_str("2").unwrap(),
+            part: 3,
+            content_type: "image/png".into(),
+            name: None,
+        };
+        let index = HashMap::from([(key, rel)]);
+        let key = index.keys().next().unwrap();
+        assert_eq!(find_valid_indexed_file(&personal, &index, key), None);
+    }
+
+    #[test]
+    fn stop_works_while_checking_attachments_that_are_already_saved() {
+        let phone = FakePhone::start();
+        seed_basic_all(&phone);
+        phone.put_row(
+            MMS_PART_URI,
+            &[
+                ("_id", Value::Int(101)),
+                ("mid", Value::Int(10)),
+                ("seq", Value::Int(1)),
+                ("chset", Value::Null),
+                ("ct", Value::Text("image/jpeg".into())),
+                ("name", Value::Text("second.jpg".into())),
+                ("cl", Value::Null),
+                ("text", Value::Null),
+            ],
+        );
+        phone.put_item("content://mms/part/101", b"second-bytes");
+        let dir = tempfile::tempdir().unwrap();
+        run_all(&phone, dir.path(), "100");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let mut seen = Vec::new();
+        let err = save_personal(
+            &Server::new(phone.addr()).with_stop(stop),
+            phone.serial(),
+            dir.path(),
+            "200",
+            &[PersonalKind::Messages],
+            &mut Vec::new(),
+            &mut |p| {
+                seen.extend(p.done);
+                if p.done == Some(1) {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err.downcast_ref::<Error>(), Some(Error::Stopped)));
+        assert_eq!(seen, [1]);
+    }
+
+    #[test]
     fn one_refused_message_list_is_named_as_missing() {
         let phone = FakePhone::start();
         seed_basic_all(&phone);
@@ -1878,13 +1948,18 @@ mod tests {
             EVENTS_URI,
             &[
                 ("_id", Value::Int(1)),
+                ("calendar_id", Value::Int(1)),
+                ("dtstart", Value::Int(1_767_225_600_000)),
                 ("rrule", Value::Text("NONSENSE".into())),
             ],
         );
         let dir = tempfile::tempdir().unwrap();
         let results = run_all(&phone, dir.path(), "100");
         assert_eq!(results[3].saved, Some(1));
-        assert_eq!(results[3].problems.len(), 1, "{:?}", results[3].problems);
+        assert_eq!(
+            results[3].problems,
+            ["1 calendar repeat rule could not be saved safely."]
+        );
     }
 
     #[test]
