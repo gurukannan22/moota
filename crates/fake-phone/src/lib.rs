@@ -21,6 +21,40 @@ const FIND_PREFIX: &[u8] = b"find ";
 const FIND_SUFFIX: &[u8] = b" -type f -exec stat -c '//%s/%Y/%n' {} +";
 const CHECKSUM_PREFIX: &[u8] = b"for f in ";
 const CHECKSUM_SUFFIX: &[u8] = b"; do sha256sum < \"$f\" || echo unreadable; done";
+const CONTENT_QUERY_PREFIX: &[u8] = b"content query --uri ";
+const CONTENT_READ_PREFIX: &[u8] = b"content read --uri ";
+const CONTENT_READ_SUM_SUFFIX: &[u8] = b" | sha256sum";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Null,
+    Int(i64),
+    Text(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum TableChange {
+    PutRow { columns: Vec<(String, Value)> },
+    RemoveRow { id: i64 },
+}
+
+#[derive(Default)]
+struct FakeTable {
+    columns: HashSet<String>,
+    rows: BTreeMap<i64, BTreeMap<String, Value>>,
+    query_count: usize,
+    scheduled: Vec<(usize, TableChange)>,
+    keep_removing: bool,
+    refuse_after_rows: Option<usize>,
+    refuse_after_queries: Option<(usize, usize)>,
+}
+
+#[derive(Default)]
+struct FakeItem {
+    data: Vec<u8>,
+    corrupt_once: bool,
+    corrupt_always: bool,
+}
 
 #[derive(Clone)]
 struct FileEntry {
@@ -52,6 +86,11 @@ struct State {
     find_status: HashMap<Vec<u8>, FindOverride>,
     transport_fail_after: Option<usize>,
     slow_chunk_delay: Option<Duration>,
+    tables: HashMap<String, FakeTable>,
+    items: HashMap<String, FakeItem>,
+    refused_providers: HashSet<String>,
+    cut_queries: HashSet<String>,
+    query_log: Vec<Vec<u8>>,
 }
 
 struct Shared {
@@ -263,6 +302,108 @@ impl FakePhone {
     pub fn set_slow_chunk_delay(&self, delay: Option<Duration>) {
         self.shared.state.lock().expect("lock").slow_chunk_delay = delay;
     }
+
+    pub fn put_row(&self, uri: &str, columns: &[(&str, Value)]) {
+        let mut state = self.shared.state.lock().expect("lock");
+        let table = state.tables.entry(uri.to_string()).or_default();
+        insert_row(
+            table,
+            columns.iter().map(|(k, v)| ((*k).to_string(), v.clone())),
+        );
+    }
+
+    pub fn remove_row(&self, uri: &str, id: i64) {
+        let mut state = self.shared.state.lock().expect("lock");
+        if let Some(table) = state.tables.get_mut(uri) {
+            table.rows.remove(&id);
+        }
+    }
+
+    pub fn put_item(&self, uri: &str, data: &[u8]) {
+        self.shared.state.lock().expect("lock").items.insert(
+            uri.to_string(),
+            FakeItem {
+                data: data.to_vec(),
+                corrupt_once: false,
+                corrupt_always: false,
+            },
+        );
+    }
+
+    pub fn refuse_provider(&self, uri: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("lock")
+            .refused_providers
+            .insert(uri.to_string());
+    }
+
+    pub fn refuse_provider_after_rows(&self, uri: &str, rows: usize) {
+        let mut state = self.shared.state.lock().expect("lock");
+        let table = state.tables.entry(uri.to_string()).or_default();
+        table.refuse_after_rows = Some(rows);
+    }
+
+    pub fn refuse_provider_after_queries(&self, uri: &str, after_queries: usize, rows: usize) {
+        let mut state = self.shared.state.lock().expect("lock");
+        let table = state.tables.entry(uri.to_string()).or_default();
+        table.refuse_after_queries = Some((after_queries, rows));
+    }
+
+    pub fn set_cut_query(&self, uri: &str, cut: bool) {
+        let mut state = self.shared.state.lock().expect("lock");
+        if cut {
+            state.cut_queries.insert(uri.to_string());
+        } else {
+            state.cut_queries.remove(uri);
+        }
+    }
+
+    pub fn after_queries(&self, uri: &str, count: usize, change: TableChange) {
+        let mut state = self.shared.state.lock().expect("lock");
+        let table = state.tables.entry(uri.to_string()).or_default();
+        table.scheduled.push((count, change));
+    }
+
+    pub fn keep_removing_per_query(&self, uri: &str) {
+        let mut state = self.shared.state.lock().expect("lock");
+        let table = state.tables.entry(uri.to_string()).or_default();
+        table.keep_removing = true;
+    }
+
+    pub fn corrupt_item_once(&self, uri: &str) {
+        if let Some(item) = self.shared.state.lock().expect("lock").items.get_mut(uri) {
+            item.corrupt_once = true;
+        }
+    }
+
+    pub fn corrupt_item_always(&self, uri: &str) {
+        if let Some(item) = self.shared.state.lock().expect("lock").items.get_mut(uri) {
+            item.corrupt_always = true;
+        }
+    }
+
+    pub fn query_log(&self) -> Vec<Vec<u8>> {
+        self.shared.state.lock().expect("lock").query_log.clone()
+    }
+}
+
+fn insert_row(table: &mut FakeTable, columns: impl IntoIterator<Item = (String, Value)>) {
+    let mut id = None;
+    let mut map = BTreeMap::new();
+    for (name, value) in columns {
+        table.columns.insert(name.clone());
+        if name == "_id" {
+            let Value::Int(v) = value else {
+                panic!("_id column must be Value::Int");
+            };
+            id = Some(v);
+        }
+        map.insert(name, value);
+    }
+    let id = id.expect("put_row requires an _id column");
+    table.rows.insert(id, map);
 }
 
 impl Drop for FakePhone {
@@ -345,10 +486,26 @@ fn check_transport(shared: &Shared, serial: &[u8]) -> Option<String> {
     }
 }
 
+enum WhereClause {
+    LessOrEqual(i64),
+    Equal(i64),
+    LessOrEqualAndNull(i64, String),
+}
+
 enum ParsedCommand {
     Storage,
     Find(Vec<u8>),
     Checksums(Vec<Vec<u8>>),
+    ContentQuery {
+        uri: String,
+        projection: Vec<String>,
+        where_clause: Option<WhereClause>,
+        sort: String,
+    },
+    ContentRead {
+        uri: String,
+        hash: bool,
+    },
 }
 
 fn parse_command(command: &[u8]) -> Result<ParsedCommand, Vec<u8>> {
@@ -371,10 +528,91 @@ fn parse_command(command: &[u8]) -> Result<ParsedCommand, Vec<u8>> {
             .map(ParsedCommand::Checksums)
             .ok_or_else(|| b"unexpected checksum command\n".to_vec());
     }
+    if let Some(cmd) = parse_content_query(command) {
+        return Ok(cmd);
+    }
+    if let Some(cmd) = parse_content_read(command) {
+        return Ok(cmd);
+    }
     let mut complaint = b"unexpected command: ".to_vec();
     complaint.extend_from_slice(command);
     complaint.push(b'\n');
     Err(complaint)
+}
+
+fn parse_content_query(command: &[u8]) -> Option<ParsedCommand> {
+    let rest = command.strip_prefix(CONTENT_QUERY_PREFIX)?;
+    let (uri_bytes, rest) = take_quoted_word(rest)?;
+    let uri = std::str::from_utf8(&uri_bytes).ok()?.to_string();
+    let rest = rest.strip_prefix(b" --user 0 --projection ")?;
+    let (proj_bytes, rest) = take_quoted_word(rest)?;
+    let proj_text = std::str::from_utf8(&proj_bytes).ok()?;
+    let projection: Vec<String> = proj_text.split(':').map(str::to_string).collect();
+    if projection.is_empty() || projection.iter().any(String::is_empty) {
+        return None;
+    }
+    let (where_clause, rest) = if let Some(after_where) = rest.strip_prefix(b" --where ") {
+        let (where_bytes, after) = take_quoted_word(after_where)?;
+        let where_text = std::str::from_utf8(&where_bytes).ok()?;
+        (Some(parse_where(where_text)?), after)
+    } else {
+        (None, rest)
+    };
+    let rest = rest.strip_prefix(b" --sort ")?;
+    let (sort_bytes, rest) = take_quoted_word(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let sort = std::str::from_utf8(&sort_bytes).ok()?.to_string();
+    Some(ParsedCommand::ContentQuery {
+        uri,
+        projection,
+        where_clause,
+        sort,
+    })
+}
+
+fn parse_where(clause: &str) -> Option<WhereClause> {
+    if let Some(rest) = clause.strip_prefix("_id<=") {
+        if let Some((num_text, col_part)) = rest.split_once(" AND ") {
+            let max_id = parse_strict_i64(num_text)?;
+            let col = col_part.strip_suffix(" IS NULL")?;
+            if col.is_empty() || !col.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            return Some(WhereClause::LessOrEqualAndNull(max_id, col.to_string()));
+        }
+        return Some(WhereClause::LessOrEqual(parse_strict_i64(rest)?));
+    }
+    if let Some(rest) = clause.strip_prefix("_id=") {
+        return Some(WhereClause::Equal(parse_strict_i64(rest)?));
+    }
+    None
+}
+
+fn parse_strict_i64(text: &str) -> Option<i64> {
+    if text.is_empty() {
+        return None;
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_content_read(command: &[u8]) -> Option<ParsedCommand> {
+    let rest = command.strip_prefix(CONTENT_READ_PREFIX)?;
+    let (uri_bytes, rest) = take_quoted_word(rest)?;
+    let uri = std::str::from_utf8(&uri_bytes).ok()?.to_string();
+    let rest = rest.strip_prefix(b" --user 0")?;
+    if rest.is_empty() {
+        Some(ParsedCommand::ContentRead { uri, hash: false })
+    } else if rest == CONTENT_READ_SUM_SUFFIX {
+        Some(ParsedCommand::ContentRead { uri, hash: true })
+    } else {
+        None
+    }
 }
 
 fn parse_one_quoted_word(input: &[u8]) -> Option<Vec<u8>> {
@@ -446,7 +684,241 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
         }
         ParsedCommand::Find(root) => handle_find(stream, shared, &root),
         ParsedCommand::Checksums(paths) => handle_checksums(stream, shared, &paths),
+        ParsedCommand::ContentQuery {
+            uri,
+            projection,
+            where_clause,
+            sort,
+        } => {
+            shared
+                .state
+                .lock()
+                .expect("lock")
+                .query_log
+                .push(command.to_vec());
+            handle_content_query(
+                stream,
+                shared,
+                &uri,
+                &projection,
+                where_clause.as_ref(),
+                &sort,
+            )
+        }
+        ParsedCommand::ContentRead { uri, hash } => {
+            shared
+                .state
+                .lock()
+                .expect("lock")
+                .query_log
+                .push(command.to_vec());
+            handle_content_read(stream, shared, &uri, hash)
+        }
     }
+}
+
+fn provider_refusal(uri: &str, detail: &str) -> Vec<u8> {
+    format!(
+        "Error while accessing provider:{uri}\njava.lang.SecurityException: {detail}\n\tat android.os.Parcel.createException(Parcel.java:1950)\n"
+    )
+    .into_bytes()
+}
+
+fn handle_content_query(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    uri: &str,
+    projection: &[String],
+    where_clause: Option<&WhereClause>,
+    sort: &str,
+) -> io::Result<()> {
+    if sort != "_id ASC" {
+        send_shell_packet(stream, 2, b"[ERROR] unsupported sort\n")?;
+        send_shell_packet(stream, 3, &[0])?;
+        return stream.flush();
+    }
+
+    let (cut, stdout, stderr) = {
+        let mut state = shared.state.lock().expect("lock");
+        let cut = state.cut_queries.contains(uri);
+        if state.refused_providers.contains(uri) {
+            (cut, Vec::new(), provider_refusal(uri, "Permission Denial"))
+        } else if let Some(table) = state.tables.get_mut(uri) {
+            let unknown_col = projection
+                .iter()
+                .find(|c| c.as_str() != "_id" && !table.columns.contains(*c))
+                .or_else(|| match where_clause {
+                    Some(WhereClause::LessOrEqualAndNull(_, col))
+                        if !table.columns.contains(col) =>
+                    {
+                        Some(col)
+                    }
+                    _ => None,
+                });
+            if let Some(col) = unknown_col {
+                (
+                    cut,
+                    Vec::new(),
+                    provider_refusal(uri, &format!("Invalid column {col}")),
+                )
+            } else {
+                let refuse_limit = table.refuse_after_rows.or_else(|| {
+                    table
+                        .refuse_after_queries
+                        .filter(|&(after, _)| table.query_count >= after)
+                        .map(|(_, rows)| rows)
+                });
+                let mut out = Vec::new();
+                let mut matched = 0usize;
+                for (&id, row) in &table.rows {
+                    let keep = match where_clause {
+                        None => true,
+                        Some(WhereClause::LessOrEqual(max)) => id <= *max,
+                        Some(WhereClause::Equal(target)) => id == *target,
+                        Some(WhereClause::LessOrEqualAndNull(max, col)) => {
+                            id <= *max && matches!(row.get(col), None | Some(Value::Null))
+                        }
+                    };
+                    if !keep {
+                        continue;
+                    }
+                    if refuse_limit.is_some_and(|limit| matched >= limit) {
+                        break;
+                    }
+                    out.extend_from_slice(format!("Row: {matched}").as_bytes());
+                    for (col_idx, col) in projection.iter().enumerate() {
+                        if col_idx == 0 {
+                            out.push(b' ');
+                        } else {
+                            out.extend_from_slice(b", ");
+                        }
+                        out.extend_from_slice(col.as_bytes());
+                        out.push(b'=');
+                        if col == "_id" {
+                            out.extend_from_slice(id.to_string().as_bytes());
+                        } else {
+                            match row.get(col) {
+                                None | Some(Value::Null) => out.extend_from_slice(b"NULL"),
+                                Some(Value::Int(n)) => {
+                                    out.extend_from_slice(n.to_string().as_bytes())
+                                }
+                                Some(Value::Text(s)) => out.extend_from_slice(s.as_bytes()),
+                            }
+                        }
+                    }
+                    out.push(b'\n');
+                    matched += 1;
+                }
+                let err = if let Some(limit) = refuse_limit {
+                    if matched >= limit {
+                        provider_refusal(uri, "Permission Denial")
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if out.is_empty() && err.is_empty() {
+                    out.extend_from_slice(b"No result found.\n");
+                }
+                table.query_count += 1;
+                let count = table.query_count;
+                let mut due = Vec::new();
+                let mut keep = Vec::new();
+                for (at, change) in table.scheduled.drain(..) {
+                    if at == count {
+                        due.push(change);
+                    } else {
+                        keep.push((at, change));
+                    }
+                }
+                table.scheduled = keep;
+                for change in due {
+                    match change {
+                        TableChange::PutRow { columns } => insert_row(table, columns),
+                        TableChange::RemoveRow { id } => {
+                            table.rows.remove(&id);
+                        }
+                    }
+                }
+                if table.keep_removing {
+                    if let Some((&last_id, _)) = table.rows.iter().next_back() {
+                        table.rows.remove(&last_id);
+                    }
+                }
+                (cut, out, err)
+            }
+        } else {
+            (cut, Vec::new(), provider_refusal(uri, "Unknown URI"))
+        }
+    };
+
+    if cut && !stdout.is_empty() {
+        let half = stdout.len() / 2;
+        send_shell_packet(stream, 1, &stdout[..half])?;
+        return stream.flush();
+    }
+    if !stdout.is_empty() {
+        send_shell_packet(stream, 1, &stdout)?;
+    }
+    if !stderr.is_empty() {
+        send_shell_packet(stream, 2, &stderr)?;
+    }
+    send_shell_packet(stream, 3, &[0])?;
+    stream.flush()
+}
+
+fn handle_content_read(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    uri: &str,
+    hash: bool,
+) -> io::Result<()> {
+    let (cut, stdout, stderr) = {
+        let mut state = shared.state.lock().expect("lock");
+        let cut = state.cut_queries.contains(uri);
+        if state.refused_providers.contains(uri) {
+            let err = provider_refusal(uri, "Permission Denial");
+            let out = if hash {
+                let empty_sum = format!("{:x}  -\n", Sha256::digest(b""));
+                empty_sum.into_bytes()
+            } else {
+                Vec::new()
+            };
+            (cut, out, err)
+        } else if let Some(item) = state.items.get_mut(uri) {
+            if hash {
+                let sum = format!("{:x}  -\n", Sha256::digest(&item.data));
+                (cut, sum.into_bytes(), Vec::new())
+            } else {
+                let mut data = item.data.clone();
+                let corrupt = item.corrupt_once || item.corrupt_always;
+                item.corrupt_once = false;
+                if corrupt && !data.is_empty() {
+                    data[0] ^= 0xFF;
+                }
+                (cut, data, Vec::new())
+            }
+        } else {
+            (cut, Vec::new(), provider_refusal(uri, "Unknown URI"))
+        }
+    };
+
+    if cut {
+        let half = stdout.len() / 2;
+        if half > 0 {
+            send_shell_packet(stream, 1, &stdout[..half])?;
+        }
+        return stream.flush();
+    }
+    if !stdout.is_empty() {
+        send_shell_packet(stream, 1, &stdout)?;
+    }
+    if !stderr.is_empty() {
+        send_shell_packet(stream, 2, &stderr)?;
+    }
+    send_shell_packet(stream, 3, &[0])?;
+    stream.flush()
 }
 
 fn handle_find(stream: &mut TcpStream, shared: &Shared, root: &[u8]) -> io::Result<()> {
@@ -741,6 +1213,36 @@ mod tests {
         assert!(parse_command(b"ls /sdcard").is_err());
         assert!(
             parse_command(b"for f in '/a'; do sha256sum \"$f\" || echo unreadable; done").is_err()
+        );
+        assert!(parse_command(
+            b"content query --uri 'content://sms' --user 0 --projection '_id' --sort '_id ASC'"
+        )
+        .is_ok());
+        assert!(parse_command(
+            b"content query --uri 'content://sms' --user 0 --projection '_id' --where '_id<=5 AND body IS NULL' --sort '_id ASC'"
+        )
+        .is_ok());
+        assert!(parse_command(
+            b"content query --uri 'content://sms' --projection '_id' --sort '_id ASC'"
+        )
+        .is_err());
+        assert!(parse_command(
+            b"content query --uri 'content://sms' --user 0 --sort '_id ASC' --projection '_id'"
+        )
+        .is_err());
+        assert!(parse_command(
+            b"content query --uri 'content://sms' --user 0 --projection '_id' --where '_id>5' --sort '_id ASC'"
+        )
+        .is_err());
+        assert!(parse_command(b"content read --uri 'content://mms/part/1' --user 0").is_ok());
+        assert!(
+            parse_command(b"content read --uri 'content://mms/part/1' --user 0 | sha256sum")
+                .is_ok()
+        );
+        assert!(parse_command(b"content read --uri 'content://mms/part/1'").is_err());
+        assert!(parse_command(b"content read --uri 'content://mms/part/1' | sha256sum").is_err());
+        assert!(
+            parse_command(b"content read --uri 'content://mms/part/1' --user 0 | md5sum").is_err()
         );
     }
 }
