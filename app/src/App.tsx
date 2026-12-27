@@ -7,7 +7,8 @@ import { Copying } from "./screens/Copying";
 import { Finished, finishedHeading } from "./screens/Finished";
 import { Problem } from "./screens/Problem";
 import { Ready } from "./screens/Ready";
-import { percent } from "./words";
+import { poseOf, stageOf, useJustConnected, type Talk } from "./talk";
+import { percent, talkLines } from "./words";
 
 export interface AppProps {
   api?: Api;
@@ -99,6 +100,17 @@ export function App({ api = realApi }: AppProps) {
   }, [api]);
 
   const liveMessage = getLiveMessage(state);
+  const justConnected = useJustConnected(state);
+  const stage = stageOf(state, justConnected);
+  const pose = poseOf(state, stage);
+  const lines = talkLines(stage, {
+    model:
+      state.step === "scanning" || state.step === "ready"
+        ? state.phone.model
+        : null,
+    files: state.step === "ready" ? state.scan.files : 0,
+  });
+  const talk: Talk = { stage, pose, lines };
 
   return (
     <div className="app">
@@ -110,6 +122,15 @@ export function App({ api = realApi }: AppProps) {
       >
         {liveMessage}
       </div>
+      <div
+        className="srOnly"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="moota-says"
+      >
+        {lines[0]}
+      </div>
       <main className="main" ref={mainRef}>
         {state.step === "connect" ? (
           <Connect
@@ -117,13 +138,14 @@ export function App({ api = realApi }: AppProps) {
             status={state.status}
             error={state.error}
             download={state.download}
+            talk={talk}
             onChoosePhone={flow.choosePhone}
             onDownloadTool={flow.downloadTool}
             onStopDownload={flow.stopDownload}
             onTryAgain={flow.tryAgain}
           />
         ) : state.step === "scanning" ? (
-          <Connect step="scanning" phone={state.phone} />
+          <Connect step="scanning" phone={state.phone} talk={talk} />
         ) : state.step === "ready" ? (
           <Ready
             phone={state.phone}
@@ -131,6 +153,7 @@ export function App({ api = realApi }: AppProps) {
             destination={state.destination}
             selected={state.selected}
             error={state.error}
+            talk={talk}
             onToggleKind={flow.toggleKind}
             onChooseFolder={flow.chooseFolder}
             onStartBackup={flow.startBackup}
@@ -140,6 +163,7 @@ export function App({ api = realApi }: AppProps) {
           state.step === "unplugged" ? (
           <Copying
             state={state}
+            talk={talk}
             onPause={flow.pause}
             onResume={flow.resume}
             onStartOver={flow.startOver}
@@ -147,12 +171,14 @@ export function App({ api = realApi }: AppProps) {
         ) : state.step === "finished" ? (
           <Finished
             report={state.report}
+            talk={talk}
             onOpenFolder={handleOpenFolder}
             onStartOver={flow.startOver}
           />
         ) : (
           <Problem
             error={state.error}
+            talk={talk}
             onTryAgain={flow.tryAgain}
             onStartOver={flow.startOver}
           />

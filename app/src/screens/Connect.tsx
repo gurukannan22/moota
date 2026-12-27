@@ -1,21 +1,25 @@
-import type { AppError, ListedPhone, PhoneInfo, PhoneStatus } from "../api";
-import type { DownloadState } from "../flow";
+import type { ListedPhone, PhoneInfo, PhoneStatus } from "../api";
+import type { ConnectError, DownloadState } from "../flow";
 import { Button } from "../parts/Button";
-import { Mascot } from "../parts/Mascot";
+import { ErrorNote } from "../parts/ErrorNote";
+import { Greeting } from "../parts/Greeting";
 import { ProgressBar } from "../parts/ProgressBar";
-import { formatBytes, percent } from "../words";
+import type { Talk } from "../talk";
+import { errorWords, formatBytes, percent } from "../words";
 import styles from "./Connect.module.css";
 
 export type ConnectProps =
   | {
       step: "scanning";
       phone: PhoneInfo;
+      talk: Talk;
     }
   | {
       step: "connect";
       status: PhoneStatus | null;
-      error: AppError | null;
+      error: ConnectError | null;
       download: DownloadState;
+      talk: Talk;
       onChoosePhone: (serial: string) => void;
       onDownloadTool: () => void;
       onStopDownload: () => void;
@@ -46,7 +50,7 @@ export function Connect(props: ConnectProps) {
       <section className={styles.screen}>
         <div className={styles.body}>
           <div className={styles.center}>
-            <Mascot pose="ready" size={220} />
+            <Greeting talk={props.talk} />
             <h1 tabIndex={-1}>Looking through your phone</h1>
             {props.phone.model !== null ? (
               <p className={styles.model}>{props.phone.model}</p>
@@ -63,6 +67,7 @@ export function Connect(props: ConnectProps) {
     status,
     error,
     download,
+    talk,
     onChoosePhone,
     onDownloadTool,
     onStopDownload,
@@ -91,7 +96,7 @@ export function Connect(props: ConnectProps) {
     <section className={styles.screen}>
       <div className={styles.body}>
         <div className={styles.center}>
-          <Mascot pose="ready" size={220} />
+          <Greeting talk={talk} />
           <h1 tabIndex={-1}>{heading}</h1>
 
           {isDownloading ? (
@@ -170,8 +175,8 @@ export function Connect(props: ConnectProps) {
           ) : null}
 
           {error !== null ? (
-            <div className={styles.errorBox} role="alert">
-              <p className={styles.errorText}>{error.message}</p>
+            <div className={styles.errorBox}>
+              <ErrorNote {...errorWords(error, error.during)} />
               <Button variant="secondary" onClick={onTryAgain}>
                 Try again
               </Button>

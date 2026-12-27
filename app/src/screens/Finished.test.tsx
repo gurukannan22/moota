@@ -1,7 +1,23 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { BackupReport } from "../api";
+import { poseOf, stageOf, type Talk } from "../talk";
+import { talkLines } from "../words";
 import { Finished } from "./Finished";
+
+function talkFor(report: BackupReport): Talk {
+  const state = {
+    step: "finished" as const,
+    phone: { serial: "S1", model: "Pixel 8" },
+    report,
+  };
+  const stage = stageOf(state, false);
+  return {
+    stage,
+    pose: poseOf(state, stage),
+    lines: talkLines(stage, { model: "Pixel 8", files: 0 }),
+  };
+}
 
 function cleanReport(): BackupReport {
   return {
@@ -37,9 +53,11 @@ describe("Finished", () => {
   it("shows done mascot, Open backup folder first, and omits zero counts", () => {
     const onOpenFolder = okOpen();
     const onStartOver = vi.fn<() => void>();
+    const doneReport = { ...cleanReport(), alreadyHad: 0 };
     const { container } = render(
       <Finished
-        report={{ ...cleanReport(), alreadyHad: 0 }}
+        report={doneReport}
+        talk={talkFor(doneReport)}
         onOpenFolder={onOpenFolder}
         onStartOver={onStartOver}
       />,
@@ -77,6 +95,7 @@ describe("Finished", () => {
     const { rerender } = render(
       <Finished
         report={nothingNewReport}
+        talk={talkFor(nothingNewReport)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -103,6 +122,7 @@ describe("Finished", () => {
       rerender(
         <Finished
           report={report}
+          talk={talkFor(report)}
           onOpenFolder={okOpen()}
           onStartOver={vi.fn<() => void>()}
         />,
@@ -122,6 +142,7 @@ describe("Finished", () => {
     render(
       <Finished
         report={cleanReport()}
+        talk={talkFor(cleanReport())}
         onOpenFolder={onOpenFolder}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -159,6 +180,7 @@ describe("Finished", () => {
     const { container } = render(
       <Finished
         report={report}
+        talk={talkFor(report)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -205,6 +227,7 @@ describe("Finished", () => {
     const { container } = render(
       <Finished
         report={report}
+        talk={talkFor(report)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -227,6 +250,7 @@ describe("Finished", () => {
     const { container } = render(
       <Finished
         report={report}
+        talk={talkFor(report)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -250,6 +274,7 @@ describe("Finished", () => {
     const { container } = render(
       <Finished
         report={report}
+        talk={talkFor(report)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -274,6 +299,7 @@ describe("Finished", () => {
     render(
       <Finished
         report={report}
+        talk={talkFor(report)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -298,6 +324,7 @@ describe("Finished", () => {
     const { container } = render(
       <Finished
         report={report}
+        talk={talkFor(report)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -325,9 +352,11 @@ describe("Finished", () => {
       { length: 51 },
       (_, index) => `find: /storage/emulated/0/p/${index + 1}: Permission denied`,
     );
+    const refusedReport = { ...cleanReport(), refused };
     const { rerender } = render(
       <Finished
-        report={{ ...cleanReport(), refused }}
+        report={refusedReport}
+        talk={talkFor(refusedReport)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
@@ -341,9 +370,11 @@ describe("Finished", () => {
       { length: 1051 },
       (_, index) => `find: /storage/emulated/0/p/${index + 1}: Permission denied`,
     );
+    const manyRefusedReport = { ...cleanReport(), refused: manyRefused };
     rerender(
       <Finished
-        report={{ ...cleanReport(), refused: manyRefused }}
+        report={manyRefusedReport}
+        talk={talkFor(manyRefusedReport)}
         onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
