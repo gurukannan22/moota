@@ -1,0 +1,179 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+
+export type Kind =
+  | "photos"
+  | "videos"
+  | "music"
+  | "documents"
+  | "chats"
+  | "other";
+
+export type ErrorCode =
+  | "busy"
+  | "stopped"
+  | "unplugged"
+  | "badInput"
+  | "failed";
+
+export interface AppError {
+  code: ErrorCode;
+  message: string;
+}
+
+export interface PhoneInfo {
+  serial: string;
+  model: string | null;
+}
+
+export interface ListedPhone {
+  serial: string;
+  model: string | null;
+  ready: boolean;
+}
+
+export type PhoneStatus =
+  | { state: "noTool" }
+  | { state: "noPhone" }
+  | { state: "unauthorized" }
+  | { state: "offline" }
+  | { state: "ready"; phone: PhoneInfo }
+  | { state: "several"; phones: ListedPhone[] };
+
+export interface KindTotal {
+  kind: Kind;
+  files: number;
+  bytes: number;
+}
+
+export interface Problem {
+  path: string;
+  reason: string;
+}
+
+export interface BackupRecord {
+  started: number;
+  ended: number | null;
+  finished: boolean;
+  problems: number;
+}
+
+export interface Destination {
+  folder: string;
+  freeBytes: number;
+  lastBackup: BackupRecord | null;
+}
+
+export interface ScanResult {
+  phone: PhoneInfo;
+  kinds: KindTotal[];
+  files: number;
+  bytes: number;
+  refused: string[];
+  skipped: string[];
+}
+
+export interface BackupReport {
+  finished: boolean;
+  found: number;
+  copied: number;
+  copiedBytes: number;
+  alreadyHad: number;
+  kinds: Kind[];
+  leftOut: KindTotal[];
+  failed: Problem[];
+  refused: string[];
+  skipped: string[];
+  folder: string;
+}
+
+export interface Progress {
+  kind: Kind;
+  doneFiles: number;
+  totalFiles: number;
+  doneBytes: number;
+  totalBytes: number;
+  secondsLeft: number | null;
+}
+
+export interface ToolProgress {
+  doneBytes: number;
+  totalBytes: number | null;
+}
+
+export type UnlistenFn = () => void;
+
+export interface Api {
+  phoneStatus: () => Promise<PhoneStatus>;
+  downloadTool: () => Promise<void>;
+  scanPhone: (serial: string) => Promise<ScanResult>;
+  startBackup: (
+    serial: string,
+    folder: string,
+    kinds: Kind[],
+  ) => Promise<BackupReport>;
+  stopJob: () => Promise<void>;
+  suggestFolder: (serial: string, model: string | null) => Promise<Destination>;
+  chooseFolder: () => Promise<string | null>;
+  checkFolder: (folder: string) => Promise<Destination>;
+  stopAndClose: () => Promise<void>;
+  onProgress: (handler: (progress: Progress) => void) => Promise<UnlistenFn>;
+  onToolProgress: (
+    handler: (progress: ToolProgress) => void,
+  ) => Promise<UnlistenFn>;
+  onCloseAsked: (handler: () => void) => Promise<UnlistenFn>;
+}
+
+const ERROR_CODES: readonly ErrorCode[] = [
+  "busy",
+  "stopped",
+  "unplugged",
+  "badInput",
+  "failed",
+];
+
+function isErrorCode(value: unknown): value is ErrorCode {
+  return (
+    typeof value === "string" && ERROR_CODES.some((code) => code === value)
+  );
+}
+
+export function toAppError(value: unknown): AppError {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "code" in value &&
+    "message" in value &&
+    isErrorCode(value.code) &&
+    typeof value.message === "string"
+  ) {
+    return { code: value.code, message: value.message };
+  }
+  return { code: "failed", message: "Something went wrong. Try again." };
+}
+
+export const api: Api = {
+  phoneStatus: () => invoke<PhoneStatus>("phone_status"),
+  downloadTool: () => invoke<void>("download_tool"),
+  scanPhone: (serial) => invoke<ScanResult>("scan_phone", { serial }),
+  startBackup: (serial, folder, kinds) =>
+    invoke<BackupReport>("start_backup", { serial, folder, kinds }),
+  stopJob: () => invoke<void>("stop_job"),
+  suggestFolder: (serial, model) =>
+    invoke<Destination>("suggest_folder", { serial, model }),
+  chooseFolder: () => invoke<string | null>("choose_folder"),
+  checkFolder: (folder) => invoke<Destination>("check_folder", { folder }),
+  stopAndClose: () => invoke<void>("stop_and_close"),
+  onProgress: (handler) =>
+    listen<Progress>("progress", (event) => {
+      handler(event.payload);
+    }),
+  onToolProgress: (handler) =>
+    listen<ToolProgress>("tool-progress", (event) => {
+      handler(event.payload);
+    }),
+  onCloseAsked: (handler) =>
+    listen("close-asked", () => {
+      handler();
+    }),
+};

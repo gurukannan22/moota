@@ -194,11 +194,33 @@ fn classify_devices(devices: Vec<adb::Device>) -> PhoneStatus {
 pub fn download_tool_with(
     data_dir: &Path,
     jobs: &JobState,
+    emit: impl FnMut(ToolProgress),
+) -> Result<(), AppError> {
+    download_tool_using(
+        data_dir,
+        jobs,
+        |dir, stop, progress| {
+            tools::download(dir, stop, progress)
+                .map(|_| ())
+                .map_err(|err| AppError::from_chain(err.chain(), format!("{err:#}")))
+        },
+        emit,
+    )
+}
+
+fn download_tool_using(
+    data_dir: &Path,
+    jobs: &JobState,
+    download: impl FnOnce(
+        &Path,
+        &std::sync::atomic::AtomicBool,
+        &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<(), AppError>,
     mut emit: impl FnMut(ToolProgress),
 ) -> Result<(), AppError> {
     let guard = jobs.try_start()?;
     let mut gate = ProgressGate::new();
-    tools::download(data_dir, &guard.stop, &mut |done_bytes, total_bytes| {
+    download(data_dir, &guard.stop, &mut |done_bytes, total_bytes| {
         if gate.should_send(
             Instant::now(),
             is_final_tool_progress(done_bytes, total_bytes),
@@ -209,8 +231,6 @@ pub fn download_tool_with(
             });
         }
     })
-    .map_err(|err| AppError::from_chain(err.chain(), format!("{err:#}")))?;
-    Ok(())
 }
 
 pub fn scan_phone_with(
@@ -862,6 +882,42 @@ mod tests {
 
         let err = check_folder_with("relative").unwrap_err();
         assert_eq!(err.code, ErrorCode::BadInput);
+    }
+
+    #[test]
+    fn download_tool_stopped_returns_stopped_and_frees_slot() {
+        let jobs = JobState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut saw_stop = false;
+        let err = download_tool_using(
+            dir.path(),
+            &jobs,
+            |_dir, stop, _progress| {
+                jobs.stop();
+                saw_stop = stop.load(std::sync::atomic::Ordering::SeqCst);
+                Err(AppError::from_adb(adb::Error::Stopped))
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(saw_stop);
+        assert_eq!(err.code, ErrorCode::Stopped);
+        assert!(!jobs.is_running());
+    }
+
+    #[test]
+    fn download_tool_failure_returns_failed_and_frees_slot() {
+        let jobs = JobState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let err = download_tool_using(
+            dir.path(),
+            &jobs,
+            |_dir, _stop, _progress| Err(AppError::from_adb(adb::Error::Refused("no".into()))),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Failed);
+        assert!(!jobs.is_running());
     }
 
     #[test]
