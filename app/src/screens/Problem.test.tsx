@@ -34,7 +34,7 @@ describe("Problem", () => {
     );
     expect(screen.getByText("Show details")).toBeTruthy();
     expect(screen.getByText("The backup folder is full.")).toBeTruthy();
-    expect(screen.getByText("What was already copied is safe.")).toBeTruthy();
+    expect(screen.getByText("Files already in the backup will not be copied again.")).toBeTruthy();
     expect(container.textContent).not.toMatch(/erase|safe to erase|\badb\b|\bserial\b|\bsha\b|\bsync\b|\bscan\b|\bapi\b/i);
 
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));

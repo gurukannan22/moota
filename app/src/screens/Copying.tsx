@@ -75,7 +75,7 @@ export function Copying({
                 </p>
               </div>
             ) : (
-              <p className={styles.lead}>What was already copied is safe.</p>
+              <p className={styles.lead}>Files already in the backup will not be copied again.</p>
             )}
             <div className={styles.actions}>
               <Button variant="primary" onClick={onResume}>

@@ -23,7 +23,7 @@ export function Problem({ error, talk, onTryAgain, onStartOver }: ProblemProps) 
           <div className={styles.errorWrap}>
             <ErrorNote {...errorWords(error, "backup")} />
           </div>
-          <p className={styles.note}>What was already copied is safe.</p>
+          <p className={styles.note}>Files already in the backup will not be copied again.</p>
           <div className={styles.actions}>
             <Button variant="primary" onClick={onTryAgain}>
               Try again
