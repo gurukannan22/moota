@@ -1,0 +1,122 @@
+.screen {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--space-6) var(--space-8) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-4);
+}
+
+.lead {
+  max-width: 48ch;
+  color: var(--muted);
+}
+
+.model {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.steps {
+  margin: 0;
+  padding: var(--space-4) var(--space-6) var(--space-4) var(--space-8);
+  max-width: 480px;
+  width: 100%;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--track);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  color: var(--ink);
+}
+
+.note {
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.phoneList {
+  width: 100%;
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.phoneButton {
+  width: 100%;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  white-space: normal;
+  text-align: center;
+}
+
+.phoneName {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.phoneHint {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.progressBlock {
+  width: 100%;
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.progressText {
+  font-size: 14px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.errorBox {
+  width: 100%;
+  max-width: 440px;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--alert);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.errorText {
+  font-size: 14px;
+  color: var(--alert);
+  overflow-wrap: anywhere;
+}
+
+.footer {
+  flex-shrink: 0;
+  padding: var(--space-4) var(--space-8) var(--space-6);
+  display: flex;
+  justify-content: center;
+  gap: var(--space-3);
+}

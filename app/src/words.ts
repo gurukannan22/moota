@@ -118,3 +118,39 @@ export function formatWhen(
     new Date(epochSeconds * 1000),
   );
 }
+
+const FIND_PERMISSION_DENIED = /^find: (.+): Permission denied$/;
+
+function stripMatchingQuotes(text: string): string {
+  if (text.length >= 2) {
+    const first = text[0];
+    const last = text[text.length - 1];
+    const matched =
+      (first === "'" && last === "'") ||
+      (first === '"' && last === '"') ||
+      (first === "\u2018" && last === "\u2019") ||
+      (first === "\u201C" && last === "\u201D");
+    if (matched) {
+      return text.slice(1, -1);
+    }
+  }
+  return text;
+}
+
+/**
+ * Extracts the path from a `find: PATH: Permission denied` line (with optional
+ * straight or curly quotes around PATH). Returns any other line unchanged so
+ * unexpected reasons are never hidden.
+ */
+export function placeName(line: string): string {
+  const match = FIND_PERMISSION_DENIED.exec(line);
+  if (match === null) {
+    return line;
+  }
+  const raw = match[1];
+  if (raw === undefined) {
+    return line;
+  }
+  const unquoted = stripMatchingQuotes(raw);
+  return unquoted.length > 0 ? unquoted : line;
+}

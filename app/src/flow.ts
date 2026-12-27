@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import {
   toAppError,
   type Api,
@@ -79,6 +79,7 @@ export type FlowState =
 export type FlowAction =
   | { type: "statusUpdated"; status: PhoneStatus; clearError?: boolean }
   | { type: "connectError"; error: AppError }
+  | { type: "connectErrorCleared" }
   | { type: "downloadStarted" }
   | { type: "toolProgress"; progress: ToolProgress }
   | { type: "downloadEnded"; error: AppError | null }
@@ -131,6 +132,11 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
       }
       // Never touch download state on a transient poll error.
       return { ...state, error: action.error };
+    case "connectErrorCleared":
+      if (state.step !== "connect") {
+        return state;
+      }
+      return { ...state, error: null };
     case "downloadStarted":
       if (state.step !== "connect") {
         return state;
@@ -318,7 +324,8 @@ export function useBackupFlow(api: Api): BackupFlow {
   const pauseRequestedRef = useRef(false);
   const pauseSentRef = useRef(false);
 
-  useEffect(() => {
+  // Before the paint, so a quick click never acts on the state of the last screen.
+  useLayoutEffect(() => {
     stateRef.current = state;
   }, [state]);
 
@@ -759,6 +766,9 @@ export function useBackupFlow(api: Api): BackupFlow {
         beginScan(current.status.phone);
       } else if (current.status !== null) {
         dispatch({ type: "statusUpdated", status: current.status, clearError: true });
+      } else {
+        dispatch({ type: "connectErrorCleared" });
+        setPollTrigger((prev) => ({ id: prev.id + 1, immediate: true }));
       }
     } else if (current.step === "problem") {
       beginBackup(current.phone, current.folder, current.kinds, null);

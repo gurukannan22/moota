@@ -1,0 +1,198 @@
+import { useId } from "react";
+import type {
+  AppError,
+  Destination,
+  Kind,
+  PhoneInfo,
+  ScanResult,
+} from "../api";
+import { Button } from "../parts/Button";
+import { Mascot } from "../parts/Mascot";
+import {
+  formatBytes,
+  formatCount,
+  formatWhen,
+  kindName,
+  placeName,
+} from "../words";
+import styles from "./Ready.module.css";
+
+export interface ReadyProps {
+  phone: PhoneInfo;
+  scan: ScanResult;
+  destination: Destination;
+  selected: Kind[];
+  error: AppError | null;
+  onToggleKind: (kind: Kind) => void;
+  onChooseFolder: () => void;
+  onStartBackup: () => void;
+}
+
+function formatKindCount(kind: Kind, count: number): string {
+  switch (kind) {
+    case "photos":
+      return formatCount(count, "photo", "photos");
+    case "videos":
+      return formatCount(count, "video", "videos");
+    case "music":
+      return formatCount(count, "song", "songs");
+    case "documents":
+      return formatCount(count, "document", "documents");
+    case "chats":
+    case "other":
+      return formatCount(count, "file", "files");
+  }
+}
+
+export function Ready({
+  phone,
+  scan,
+  destination,
+  selected,
+  error,
+  onToggleKind,
+  onChooseFolder,
+  onStartBackup,
+}: ReadyProps) {
+  const hintId = useId();
+  const available = scan.kinds.filter((item) => item.files > 0);
+  const nothingFound = available.length === 0;
+  const selectedSet = new Set(selected);
+  const selectedBytes = available
+    .filter((item) => selectedSet.has(item.kind))
+    .reduce((sum, item) => sum + item.bytes, 0);
+  const allSelected =
+    available.length > 0 &&
+    available.every((item) => selectedSet.has(item.kind));
+  const noneSelected = selected.length === 0;
+  const notEnoughSpace = !noneSelected && selectedBytes > destination.freeBytes;
+
+  const headingText = phone.model
+    ? `Ready to back up ${phone.model}`
+    : "Ready to back up your phone";
+
+  const lastBackup = destination.lastBackup;
+
+  return (
+    <section className={styles.screen}>
+      <div className={styles.body}>
+        <div className={styles.header}>
+          <Mascot pose="ready" />
+          <div className={styles.headerText}>
+            <h1 tabIndex={-1} className={styles.heading}>
+              {headingText}
+            </h1>
+            <p className={styles.meta}>
+              {formatCount(scan.files, "file", "files")} found (
+              {formatBytes(scan.bytes)})
+            </p>
+          </div>
+        </div>
+
+        {nothingFound ? (
+          <p id={hintId} className={styles.emptyState}>
+            Moota found no files to back up on this phone.
+          </p>
+        ) : (
+          <div className={styles.tiles}>
+            {available.map((item) => (
+              <label key={item.kind} className={styles.tile}>
+                <input
+                  type="checkbox"
+                  className={styles.checkbox}
+                  checked={selectedSet.has(item.kind)}
+                  onChange={() => {
+                    onToggleKind(item.kind);
+                  }}
+                />
+                <span className={styles.tileText}>
+                  <span className={styles.tileName}>{kindName(item.kind)}</span>
+                  <span className={styles.tileMeta}>
+                    {formatKindCount(item.kind, item.files)} ·{" "}
+                    {formatBytes(item.bytes)}
+                  </span>
+                </span>
+              </label>
+            ))}
+          </div>
+        )}
+
+        <div className={styles.destination}>
+          <div className={styles.destinationInfo}>
+            <span className={styles.destinationLabel}>Save to</span>
+            <p className={styles.folderPath}>{destination.folder}</p>
+            <p className={styles.meta}>
+              {formatBytes(destination.freeBytes)} free
+            </p>
+            {lastBackup !== null ? (
+              <p className={styles.meta}>
+                Last backup: {formatWhen(lastBackup.ended ?? lastBackup.started)}
+                {lastBackup.finished ? "" : " (did not finish)"}
+              </p>
+            ) : null}
+          </div>
+          <Button variant="secondary" onClick={onChooseFolder}>
+            Change folder
+          </Button>
+        </div>
+
+        {error !== null ? (
+          <p className={styles.errorText} role="alert">
+            {error.message}
+          </p>
+        ) : null}
+
+        {scan.skipped.length > 0 ? (
+          <div className={styles.skippedNotice} role="status">
+            <p>
+              Moota could not read this storage, so it will not be in the
+              backup:
+            </p>
+            <ul className={styles.pathList}>
+              {scan.skipped.map((entry, index) => (
+                <li key={`${entry}-${index}`}>{entry}</li>
+              ))}
+            </ul>
+            <p>Unplug the phone and plug it in again to try once more.</p>
+          </div>
+        ) : null}
+
+        {scan.refused.length > 0 ? (
+          <details className={styles.details}>
+            <summary className={styles.summary}>
+              {scan.refused.length === 1
+                ? "Android keeps 1 place private. It is not included."
+                : `Android keeps ${formatCount(scan.refused.length, "place", "places")} private. They are not included.`}
+            </summary>
+            <ul className={styles.pathList}>
+              {scan.refused.map((line, index) => (
+                <li key={`${line}-${index}`}>{placeName(line)}</li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
+      </div>
+
+      <div className={styles.footer}>
+        <div className={styles.footerNote}>
+          {!nothingFound && noneSelected ? (
+            <p id={hintId}>Choose at least one kind of file to back up.</p>
+          ) : notEnoughSpace ? (
+            <p className={styles.warning}>
+              There may not be enough free space for everything selected. Files
+              already copied will not need more room.
+            </p>
+          ) : null}
+        </div>
+        <Button
+          variant="primary"
+          disabled={nothingFound || noneSelected}
+          aria-describedby={nothingFound || noneSelected ? hintId : undefined}
+          onClick={onStartBackup}
+        >
+          {allSelected ? "Back up everything" : "Back up selected"}
+        </Button>
+      </div>
+    </section>
+  );
+}

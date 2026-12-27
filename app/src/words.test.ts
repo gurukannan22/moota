@@ -7,6 +7,7 @@ import {
   formatWhen,
   kindName,
   percent,
+  placeName,
 } from "./words";
 
 describe("formatBytes", () => {
@@ -101,5 +102,41 @@ describe("formatWhen", () => {
     expect(formatted).toContain("2023");
     expect(formatted).toContain("Nov");
     expect(formatted).toContain("14");
+  });
+});
+
+describe("placeName", () => {
+  it("extracts paths from find permission denied lines and keeps other lines unchanged", () => {
+    expect(
+      placeName("find: /storage/emulated/0/Android/data: Permission denied"),
+    ).toBe("/storage/emulated/0/Android/data");
+    expect(
+      placeName("find: /storage/emulated/0/Notes: 2024: Permission denied"),
+    ).toBe("/storage/emulated/0/Notes: 2024");
+    expect(
+      placeName("find: '/storage/emulated/0/Android/obb': Permission denied"),
+    ).toBe("/storage/emulated/0/Android/obb");
+    expect(
+      placeName('find: "/storage/emulated/0/Android/obb": Permission denied'),
+    ).toBe("/storage/emulated/0/Android/obb");
+    expect(
+      placeName(
+        "find: \u2018/storage/emulated/0/Notes: old\u2019: Permission denied",
+      ),
+    ).toBe("/storage/emulated/0/Notes: old");
+    expect(
+      placeName(
+        "find: \u201C/storage/emulated/0/Notes: old\u201D: Permission denied",
+      ),
+    ).toBe("/storage/emulated/0/Notes: old");
+    expect(placeName("find: '': Permission denied")).toBe(
+      "find: '': Permission denied",
+    );
+    expect(placeName("find: /storage/emulated/0/bad: I/O error")).toBe(
+      "find: /storage/emulated/0/bad: I/O error",
+    );
+    expect(placeName("SD card (/storage/1234-5678): I/O error")).toBe(
+      "SD card (/storage/1234-5678): I/O error",
+    );
   });
 });

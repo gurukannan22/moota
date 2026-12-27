@@ -1,0 +1,185 @@
+import type { AppError, ListedPhone, PhoneInfo, PhoneStatus } from "../api";
+import type { DownloadState } from "../flow";
+import { Button } from "../parts/Button";
+import { Mascot } from "../parts/Mascot";
+import { ProgressBar } from "../parts/ProgressBar";
+import { formatBytes, percent } from "../words";
+import styles from "./Connect.module.css";
+
+export type ConnectProps =
+  | {
+      step: "scanning";
+      phone: PhoneInfo;
+    }
+  | {
+      step: "connect";
+      status: PhoneStatus | null;
+      error: AppError | null;
+      download: DownloadState;
+      onChoosePhone: (serial: string) => void;
+      onDownloadTool: () => void;
+      onStopDownload: () => void;
+      onTryAgain: () => void;
+    };
+
+function phoneLabels(phones: ListedPhone[]): Map<string, string> {
+  const counts = new Map<string, number>();
+  for (const phone of phones) {
+    const base = phone.model ?? "Android phone";
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  const labels = new Map<string, string>();
+  for (const phone of phones) {
+    const base = phone.model ?? "Android phone";
+    const isDuplicate = (counts.get(base) ?? 0) > 1;
+    labels.set(
+      phone.serial,
+      isDuplicate ? `${base} (${phone.serial.slice(-4)})` : base,
+    );
+  }
+  return labels;
+}
+
+export function Connect(props: ConnectProps) {
+  if (props.step === "scanning") {
+    return (
+      <section className={styles.screen}>
+        <div className={styles.body}>
+          <Mascot pose="ready" />
+          <h1 tabIndex={-1}>Looking through your phone</h1>
+          {props.phone.model !== null ? (
+            <p className={styles.model}>{props.phone.model}</p>
+          ) : (
+            <p className={styles.lead}>Your phone</p>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  const {
+    status,
+    error,
+    download,
+    onChoosePhone,
+    onDownloadTool,
+    onStopDownload,
+    onTryAgain,
+  } = props;
+
+  const isDownloading = download !== null;
+  const totalBytes =
+    download === null || download === "starting" ? null : download.totalBytes;
+  const doneBytes =
+    download === null || download === "starting" ? 0 : download.doneBytes;
+  const downloadPercent =
+    totalBytes !== null && totalBytes > 0
+      ? percent(doneBytes, totalBytes)
+      : undefined;
+
+  const labels =
+    status?.state === "several" ? phoneLabels(status.phones) : null;
+
+  return (
+    <section className={styles.screen}>
+      <div className={styles.body}>
+        <Mascot pose="ready" />
+        <h1 tabIndex={-1}>Connect your phone</h1>
+
+        {isDownloading ? (
+          <div className={styles.progressBlock}>
+            <ProgressBar
+              label="Downloading Google's phone connector"
+              value={downloadPercent}
+            />
+            <p className={styles.progressText}>
+              {download === "starting"
+                ? "Starting download"
+                : totalBytes !== null && totalBytes > 0 && downloadPercent !== undefined
+                  ? `${formatBytes(doneBytes)} of ${formatBytes(totalBytes)} (${downloadPercent}%)`
+                  : `${formatBytes(doneBytes)} downloaded`}
+            </p>
+          </div>
+        ) : status === null ? (
+          error === null ? (
+            <p className={styles.lead}>Looking for a phone</p>
+          ) : null
+        ) : status.state === "noPhone" ? (
+          <>
+            <ol className={styles.steps}>
+              <li>Open Settings, then About phone.</li>
+              <li>Tap Build number seven times.</li>
+              <li>Go back and open Developer options (often under System).</li>
+              <li>Turn on USB debugging.</li>
+              <li>Connect the cable.</li>
+            </ol>
+            <p className={styles.note}>
+              Menu names differ a little between phones.
+            </p>
+          </>
+        ) : status.state === "unauthorized" ? (
+          <p className={styles.lead}>Unlock the phone and tap Allow</p>
+        ) : status.state === "offline" ? (
+          <p className={styles.lead}>Unplug the cable and plug it in again</p>
+        ) : status.state === "ready" ? (
+          <p className={styles.model}>{status.phone.model ?? "Your phone"}</p>
+        ) : status.state === "noTool" ? (
+          <p className={styles.lead}>
+            Moota needs Google&apos;s small phone connector to talk to your
+            phone. It comes from Google.
+          </p>
+        ) : status.state === "several" ? (
+          <>
+            <p className={styles.lead}>Choose which phone to back up</p>
+            <div className={styles.phoneList}>
+              {status.phones.map((phone) => {
+                const label = labels?.get(phone.serial) ?? phone.model ?? "Android phone";
+                return (
+                  <Button
+                    key={phone.serial}
+                    variant="secondary"
+                    className={styles.phoneButton}
+                    disabled={!phone.ready}
+                    onClick={() => {
+                      onChoosePhone(phone.serial);
+                    }}
+                  >
+                    <span className={styles.phoneName}>{label}</span>
+                    {!phone.ready ? (
+                      <span className={styles.phoneHint}>
+                        Unlock it and tap Allow
+                      </span>
+                    ) : null}
+                  </Button>
+                );
+              })}
+            </div>
+          </>
+        ) : null}
+
+        {error !== null ? (
+          <div className={styles.errorBox} role="alert">
+            <p className={styles.errorText}>{error.message}</p>
+            <Button variant="secondary" onClick={onTryAgain}>
+              Try again
+            </Button>
+          </div>
+        ) : null}
+      </div>
+
+      {isDownloading ? (
+        <div className={styles.footer}>
+          <Button variant="secondary" onClick={onStopDownload}>
+            Stop
+          </Button>
+        </div>
+      ) : status?.state === "noTool" ? (
+        <div className={styles.footer}>
+          <Button variant="primary" onClick={onDownloadTool}>
+            Download it
+          </Button>
+        </div>
+      ) : null}
+    </section>
+  );
+}

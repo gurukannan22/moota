@@ -800,4 +800,64 @@ describe("useBackupFlow", () => {
     expect(harness.unlistenProgress).toHaveBeenCalledTimes(2);
     expect(harness.unlistenToolProgress).toHaveBeenCalledTimes(2);
   });
+
+  it("retries immediately on tryAgain when status is null and ignores a late answer from the older look", async () => {
+    const harness = makeFakeApi();
+    const initialErr: AppError = { code: "failed", message: "lookup failed" };
+    const stalePoll = deferred<PhoneStatus>();
+    const freshPoll = deferred<PhoneStatus>();
+    harness.phoneStatus
+      .mockRejectedValueOnce(initialErr)
+      .mockReturnValueOnce(stalePoll.promise)
+      .mockReturnValueOnce(freshPoll.promise);
+
+    const { result } = renderHook(() => useBackupFlow(harness.api));
+    await flushMicrotasks();
+    expect(harness.phoneStatus).toHaveBeenCalledTimes(1);
+    expect(result.current.state).toMatchObject({
+      step: "connect",
+      status: null,
+      error: initialErr,
+    });
+
+    // First tryAgain clears the error and asks immediately without waiting 1.5s.
+    act(() => {
+      result.current.tryAgain();
+    });
+    expect(result.current.state).toMatchObject({
+      step: "connect",
+      status: null,
+      error: null,
+    });
+    expect(harness.phoneStatus).toHaveBeenCalledTimes(2);
+
+    // Second tryAgain while the older look is still pending cancels it and starts a new one.
+    act(() => {
+      result.current.tryAgain();
+    });
+    expect(harness.phoneStatus).toHaveBeenCalledTimes(3);
+
+    // A late answer from the older look must be ignored.
+    act(() => {
+      stalePoll.resolve({ state: "ready", phone: phoneB });
+    });
+    await flushMicrotasks();
+    expect(harness.scanPhone).not.toHaveBeenCalled();
+    expect(result.current.state).toMatchObject({
+      step: "connect",
+      status: null,
+      error: null,
+    });
+
+    // Only the latest look updates the state.
+    act(() => {
+      freshPoll.resolve({ state: "noPhone" });
+    });
+    await flushMicrotasks();
+    expect(result.current.state).toMatchObject({
+      step: "connect",
+      status: { state: "noPhone" },
+      error: null,
+    });
+  });
 });
