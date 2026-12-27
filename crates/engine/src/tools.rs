@@ -1079,6 +1079,8 @@ mod tests {
             "/etc/passwd",
             "platform-tools/C:/bad",
             "platform-tools\\adb",
+            "platform-tools/a\\b",
+            "platform-tools/..\\..\\escape",
             "other/file",
             "platform-tools-fake/adb",
             "platform-tools/a\0b",

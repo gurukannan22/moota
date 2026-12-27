@@ -22,4 +22,5 @@ ureq = { version = "3", default-features = false, features = ["native-tls-no-def
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+fake-phone = { path = "../fake-phone" }
 tempfile = "3"

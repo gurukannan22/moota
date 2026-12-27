@@ -9,6 +9,7 @@ copy, names what it could not copy, and can put the backup on another phone.
 | --- | --- |
 | `crates/engine` | Talks to phones, copies, checks, restores, reads backups. No interface code |
 | `crates/engine` binary `moota-cli` | The same work from a terminal, for testing |
+| `crates/fake-phone` | Invented phone for tests and for looking at the screens; never shipped |
 | `app/src-tauri` | Tauri commands and events over the engine; one job at a time |
 | `app/src` | React screens |
 

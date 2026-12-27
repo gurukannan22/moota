@@ -1,0 +1,9 @@
+[package]
+name = "fake-phone"
+version = "0.1.0"
+edition = "2021"
+description = "In-memory invented Android phone over the adb server protocol, for tests and demos"
+publish = false
+
+[dependencies]
+sha2 = "0.10"

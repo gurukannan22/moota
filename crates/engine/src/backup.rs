@@ -912,20 +912,7 @@ impl<'a> Job<'a> {
         let mut rest = files;
         while !rest.is_empty() {
             self.server.check_stopped()?;
-            let mut command = b"for f in".to_vec();
-            let mut count = 0;
-            let mut largest = 0u64;
-            for &(path, size) in rest {
-                let word = quote(path);
-                if count > 0 && command.len() + word.len() > MAX_COMMAND {
-                    break;
-                }
-                command.push(b' ');
-                command.extend(word);
-                largest = largest.max(size);
-                count += 1;
-            }
-            command.extend(b"; do sha256sum < \"$f\" || echo unreadable; done");
+            let (command, count, largest) = checksum_command(rest);
             let out = self.server.shell(
                 self.serial,
                 &command,
@@ -1140,6 +1127,26 @@ fn created_older_dirs(older_base: &Path, parent: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Builds one checksum shell command for a prefix of `files` that fits within `MAX_COMMAND`.
+/// Returns the command bytes, how many files it covers, and the largest file size in it.
+fn checksum_command(files: &[(&[u8], u64)]) -> (Vec<u8>, usize, u64) {
+    let mut command = b"for f in".to_vec();
+    let mut count = 0;
+    let mut largest = 0u64;
+    for &(path, size) in files {
+        let word = quote(path);
+        if count > 0 && command.len() + word.len() > MAX_COMMAND {
+            break;
+        }
+        command.push(b' ');
+        command.extend(word);
+        largest = largest.max(size);
+        count += 1;
+    }
+    command.extend(b"; do sha256sum < \"$f\" || echo unreadable; done");
+    (command, count, largest)
+}
+
 fn free_older_path(folder: &Path, stamp: &str, local: &str) -> Result<PathBuf> {
     let base = folder.join("Older versions");
     let mut n = 1u64;
@@ -1151,6 +1158,7 @@ fn free_older_path(folder: &Path, stamp: &str, local: &str) -> Result<PathBuf> {
         };
         let mut candidate = base.join(dir);
         candidate.extend(local.split('/'));
+        check_older_parents(folder, &candidate)?;
         match fs::symlink_metadata(&candidate) {
             Ok(_) => n += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
@@ -1164,6 +1172,37 @@ fn free_older_path(folder: &Path, stamp: &str, local: &str) -> Result<PathBuf> {
             }
         }
     }
+}
+
+/// Checks each parent from `Older versions` down without following links so Windows and Mac
+/// fail the same way when a file or link sits in the path.
+fn check_older_parents(folder: &Path, candidate: &Path) -> Result<()> {
+    let Some(parent) = candidate.parent() else {
+        return Ok(());
+    };
+    let Ok(rel) = parent.strip_prefix(folder) else {
+        return Ok(());
+    };
+    let mut current = folder.to_path_buf();
+    for part in rel.components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => {
+                bail!(
+                    "could not save an older copy because {} is not a folder",
+                    current.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("could not check for an older copy at {}", current.display())
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn batch_len(files: &[&PhoneFile]) -> usize {
@@ -1279,6 +1318,92 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("Older versions"), b"not a folder").unwrap();
         assert!(free_older_path(dir.path(), "100", "Internal storage/a.txt").is_err());
+    }
+
+    #[test]
+    fn older_version_path_fails_when_middle_parent_is_a_file() {
+        // Older versions itself is a file (also verifies the error names the path).
+        let dir1 = tempfile::tempdir().unwrap();
+        let older = dir1.path().join("Older versions");
+        fs::write(&older, b"not a folder").unwrap();
+        let err1 = free_older_path(dir1.path(), "100", "Internal storage/a.txt").unwrap_err();
+        assert!(format!("{err1:#}").contains(&older.display().to_string()));
+
+        // A file in the middle of the path (stamp folder is a file).
+        let dir2 = tempfile::tempdir().unwrap();
+        let stamp_dir = dir2.path().join("Older versions").join("100");
+        fs::create_dir_all(stamp_dir.parent().unwrap()).unwrap();
+        fs::write(&stamp_dir, b"not a folder").unwrap();
+        let err2 = free_older_path(dir2.path(), "100", "Internal storage/a.txt").unwrap_err();
+        assert!(format!("{err2:#}").contains(&stamp_dir.display().to_string()));
+
+        // A deeper folder inside the path is a file.
+        let dir3 = tempfile::tempdir().unwrap();
+        let inner = dir3
+            .path()
+            .join("Older versions")
+            .join("100")
+            .join("Internal storage");
+        fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        fs::write(&inner, b"not a folder").unwrap();
+        let err3 = free_older_path(dir3.path(), "100", "Internal storage/a.txt").unwrap_err();
+        assert!(format!("{err3:#}").contains(&inner.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_command_quotes_awkward_names_for_real_sh() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let names: &[&[u8]] = &[
+            b"it's.jpg",
+            b"$HOME `id`.jpg",
+            b"line1\nline2.jpg",
+            b"-dash.jpg",
+            b"quote\"slash\\.jpg",
+            // macOS APFS rejects invalid UTF-8 file names, so add that case on Linux only.
+            #[cfg(target_os = "linux")]
+            b"bad\xffname.jpg",
+        ];
+
+        let mut paths = Vec::new();
+        let mut expected = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let path = dir.path().join(OsStr::from_bytes(name));
+            let content = format!("content-{i}").into_bytes();
+            fs::write(&path, &content).unwrap();
+            let digest = format!("{:x}", Sha256::digest(&content));
+            paths.push((path.as_os_str().as_bytes().to_vec(), content.len() as u64));
+            expected.push(digest);
+        }
+        let refs: Vec<(&[u8], u64)> = paths.iter().map(|(p, s)| (p.as_slice(), *s)).collect();
+        let (cmd, count, _) = checksum_command(&refs);
+        assert_eq!(count, paths.len());
+
+        let mut script =
+            b"command -v sha256sum >/dev/null 2>&1 || sha256sum() { shasum -a 256 \"$@\"; }\n"
+                .to_vec();
+        script.extend(cmd);
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(OsString::from_vec(script))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let got: Vec<&str> = stdout
+            .lines()
+            .map(|line| line.split_whitespace().next().unwrap_or(""))
+            .collect();
+        let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(got, expected_refs);
     }
 
     #[test]
