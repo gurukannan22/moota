@@ -16,6 +16,7 @@ const MAX_TABLE_TRIES: usize = 3;
 
 pub struct Table<'a> {
     pub uri: &'a str,
+    pub where_id: &'a str,
     pub numbers: &'a [&'a str],
     pub texts: &'a [&'a str],
 }
@@ -34,6 +35,7 @@ enum TableIssue {
 
 pub fn read_table(server: &Server, serial: &str, table: &Table) -> adb::Result<Vec<Row>> {
     validate_uri(table.uri)?;
+    validate_where_column(table.where_id)?;
     for &col in table.numbers.iter().chain(table.texts.iter()) {
         validate_column(col)?;
     }
@@ -62,7 +64,8 @@ fn read_table_once(
     let Some(&max_id) = ids.last() else {
         return Ok(Ok(Vec::new()));
     };
-    let range = format!("_id<={max_id}");
+    let where_id = table.where_id;
+    let range = format!("{where_id}<={max_id}");
 
     let numbers_by_row = if table.numbers.is_empty() {
         vec![Vec::new(); ids.len()]
@@ -90,7 +93,7 @@ fn read_table_once(
                     match maybe_val {
                         Some(val) => resolved.push(val),
                         None => {
-                            let single_where = format!("_id={}", ids[i]);
+                            let single_where = format!("{where_id}={}", ids[i]);
                             let single_out = run_query(
                                 server,
                                 serial,
@@ -310,6 +313,20 @@ fn validate_uri(uri: &str) -> adb::Result<()> {
 
 fn validate_column(name: &str) -> adb::Result<()> {
     if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Ok(())
+    } else {
+        Err(Error::Refused(INVALID_QUERY.to_string()))
+    }
+}
+
+/// Allows a table-qualified id column such as `Attendees._id` for joined providers
+/// where an unqualified `_id` in `--where` is rejected as ambiguous.
+fn validate_where_column(name: &str) -> adb::Result<()> {
+    let ok = name == "_id"
+        || name
+            .split_once('.')
+            .is_some_and(|(table, col)| col == "_id" && validate_column(table).is_ok());
+    if ok {
         Ok(())
     } else {
         Err(Error::Refused(INVALID_QUERY.to_string()))
@@ -665,6 +682,13 @@ mod tests {
         assert!(validate_column("").is_err());
         assert!(validate_column("bad-name").is_err());
         assert!(validate_column("a:b").is_err());
+
+        assert!(validate_where_column("_id").is_ok());
+        assert!(validate_where_column("Attendees._id").is_ok());
+        assert!(validate_where_column("").is_err());
+        assert!(validate_where_column("._id").is_err());
+        assert!(validate_where_column("Attendees.other").is_err());
+        assert!(validate_where_column("a.b._id").is_err());
     }
 
     #[test]

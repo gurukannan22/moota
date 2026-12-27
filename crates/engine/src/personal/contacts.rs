@@ -2,8 +2,9 @@
 
 use crate::adb::{self, Error, Server};
 use crate::content::{self, read_table, Row, Table};
+use crate::personal::read_linked_tables;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 
 const CONTACTS_URI: &str = "content://com.android.contacts/contacts";
 const DATA_URI: &str = "content://com.android.contacts/data";
@@ -11,11 +12,9 @@ const GROUPS_URI: &str = "content://com.android.contacts/groups";
 const DISPLAY_PHOTO_PREFIX: &str = "content://com.android.contacts/display_photo/";
 const DATA_PHOTO_PREFIX: &str = "content://com.android.contacts/data/";
 const MIME_PREFIX: &str = "vnd.android.cursor.item/";
-const KEPT_CHANGING: &str = "this list kept changing on the phone while it was being read";
 const MISSING_CONTACTS: &str =
     "Some contacts were missing from the phone's main contact list, so their star and picture could not be saved";
 const EMPTY_PHOTO: &str = "the contact picture was empty";
-const MAX_TRIES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -251,55 +250,33 @@ fn read_contacts_and_data(
     server: &Server,
     serial: &str,
 ) -> adb::Result<(Vec<Row>, Vec<Row>, bool)> {
-    let mut prev_missing: Option<BTreeSet<i64>> = None;
-    for _attempt in 0..MAX_TRIES {
-        server.check_stopped()?;
-        let contact_rows = read_table(
-            server,
-            serial,
-            &Table {
-                uri: CONTACTS_URI,
-                numbers: &["starred", "photo_id", "photo_file_id"],
-                texts: &["display_name"],
-            },
-        )?;
-        // Never request data15: it holds the raw picture blob and prints as "BLOB".
-        let data_rows = read_table(
-            server,
-            serial,
-            &Table {
-                uri: DATA_URI,
-                numbers: &[
-                    "contact_id",
-                    "raw_contact_id",
-                    "name_raw_contact_id",
-                    "is_primary",
-                    "is_super_primary",
-                ],
-                texts: &[
-                    "mimetype", "data1", "data2", "data3", "data4", "data5", "data6", "data7",
-                    "data8", "data9", "data10",
-                ],
-            },
-        )?;
-
-        let known_ids: HashSet<i64> = contact_rows.iter().map(|r| r.id).collect();
-        let missing: BTreeSet<i64> = data_rows
-            .iter()
-            .filter_map(|row| row.numbers.first().copied().flatten())
-            .filter(|cid| !known_ids.contains(cid))
-            .collect();
-        if missing.is_empty() {
-            return Ok((contact_rows, data_rows, false));
-        }
-        // If the exact same ids are missing on two reads in a row, treat them as orphans
-        // rather than failing the whole backup for one odd row.
-        if prev_missing.as_ref() == Some(&missing) {
-            return Ok((contact_rows, data_rows, true));
-        }
-        prev_missing = Some(missing);
-    }
-    Err(Error::Refused(KEPT_CHANGING.to_string()))
+    // Never request data15: it holds the raw picture blob and prints as "BLOB".
+    read_linked_tables(
+        server,
+        serial,
+        &Table {
+            uri: CONTACTS_URI,
+            where_id: "_id",
+            numbers: &["starred", "photo_id", "photo_file_id"],
+            texts: &["display_name"],
+        },
+        &Table {
+            uri: DATA_URI,
+            where_id: "_id",
+            numbers: &[
+                "contact_id",
+                "raw_contact_id",
+                "name_raw_contact_id",
+                "is_primary",
+                "is_super_primary",
+            ],
+            texts: &[
+                "mimetype", "data1", "data2", "data3", "data4", "data5", "data6", "data7", "data8",
+                "data9", "data10",
+            ],
+        },
+        |_| true,
+    )
 }
 
 fn read_groups(server: &Server, serial: &str) -> adb::Result<HashMap<i64, String>> {
@@ -308,6 +285,7 @@ fn read_groups(server: &Server, serial: &str) -> adb::Result<HashMap<i64, String
         serial,
         &Table {
             uri: GROUPS_URI,
+            where_id: "_id",
             numbers: &["deleted"],
             texts: &["title"],
         },

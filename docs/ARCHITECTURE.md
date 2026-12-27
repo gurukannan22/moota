@@ -85,6 +85,20 @@ so Moota reads `content://com.android.contacts/{contacts,data,groups}` directly 
 itself with proper escaping, UTF-8-safe 75-byte line folding, and per-photo streaming through
 `display_photo/<file_id>` with fallback to `data/<data_id>`.
 
+Calls: Moota reads `content://call_log/calls` using only older, widely supported columns so older
+phones do not refuse the whole query. Direction, number presentation and video call flags are
+recorded as structured JSON; calls with no number are kept, and missing dates are counted in one
+problem. Android leaves voicemail entries out of `call_log/calls`.
+
+Calendar: Moota reads `content://com.android.calendar/{calendars,events,reminders,attendees}` and
+writes a single RFC 5545 iCalendar (`.ics`) file with shared UTF-8-safe folding and text escaping.
+Because Android builds `content://com.android.calendar/attendees` from three joined tables, a plain
+`_id` in `--where` is rejected as ambiguous while `Attendees._id` works (`Table.where_id`); sorting
+by `_id` and the printed `_id` column stay unchanged. Events with no start time are counted and
+left out of the `.ics`; repeating rules and addresses are strictly validated so no value can start
+a new property. Time zone blocks (`VTIMEZONE`) are built from bundled IANA zone data via `jiff` so
+repeating events keep local clock times across daylight-saving changes on every platform.
+
 ### Restore
 
 | Kind | How |

@@ -54,6 +54,7 @@ fn reads_numbers_texts_null_literal_null_emoji_and_awkward_newlines() {
         phone.serial(),
         &Table {
             uri,
+            where_id: "_id",
             numbers: &["date", "kind"],
             texts: &["body"],
         },
@@ -114,6 +115,7 @@ fn recovers_forged_row_starts_and_rereads_only_doubtful_rows() {
         phone.serial(),
         &Table {
             uri,
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -171,6 +173,7 @@ fn forged_row_in_middle_leaves_unrelated_rows_untouched() {
         phone.serial(),
         &Table {
             uri,
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -210,6 +213,7 @@ fn reads_5000_rows_in_a_fixed_small_number_of_queries() {
         phone.serial(),
         &Table {
             uri,
+            where_id: "_id",
             numbers: &["date"],
             texts: &["body"],
         },
@@ -237,6 +241,7 @@ fn handles_empty_refused_partial_refusal_cut_and_stop_without_leaking_text() {
             phone.serial(),
             &Table {
                 uri: "content://empty",
+                where_id: "_id",
                 numbers: &[],
                 texts: &[],
             },
@@ -257,6 +262,7 @@ fn handles_empty_refused_partial_refusal_cut_and_stop_without_leaking_text() {
         phone.serial(),
         &Table {
             uri: "content://blocked",
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -291,6 +297,7 @@ fn handles_empty_refused_partial_refusal_cut_and_stop_without_leaking_text() {
         phone.serial(),
         &Table {
             uri: "content://partial",
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -318,6 +325,7 @@ fn handles_empty_refused_partial_refusal_cut_and_stop_without_leaking_text() {
         phone.serial(),
         &Table {
             uri: "content://cut",
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -333,6 +341,7 @@ fn handles_empty_refused_partial_refusal_cut_and_stop_without_leaking_text() {
         phone.serial(),
         &Table {
             uri: "content://empty",
+            where_id: "_id",
             numbers: &[],
             texts: &[],
         },
@@ -370,6 +379,7 @@ fn handles_arrival_removal_and_continuously_changing_tables() {
         phone.serial(),
         &Table {
             uri,
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -399,6 +409,7 @@ fn handles_arrival_removal_and_continuously_changing_tables() {
         phone.serial(),
         &Table {
             uri: uri2,
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -425,6 +436,7 @@ fn handles_arrival_removal_and_continuously_changing_tables() {
         phone.serial(),
         &Table {
             uri: uri3,
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -477,6 +489,7 @@ fn detects_row_removed_before_closing_id_check_and_after_numbers_first_query() {
         phone.serial(),
         &Table {
             uri,
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -519,6 +532,7 @@ fn detects_row_removed_before_closing_id_check_and_after_numbers_first_query() {
         phone.serial(),
         &Table {
             uri: uri_nums,
+            where_id: "_id",
             numbers: &["date"],
             texts: &[],
         },
@@ -563,6 +577,7 @@ fn refuses_partial_failure_on_text_query_without_leaking_text() {
         phone.serial(),
         &Table {
             uri,
+            where_id: "_id",
             numbers: &[],
             texts: &["body"],
         },
@@ -588,6 +603,7 @@ fn rejects_bad_uri_and_bad_column_without_sending_any_command() {
             phone.serial(),
             &Table {
                 uri: "http://not-content",
+                where_id: "_id",
                 numbers: &[],
                 texts: &[],
             },
@@ -600,6 +616,7 @@ fn rejects_bad_uri_and_bad_column_without_sending_any_command() {
             phone.serial(),
             &Table {
                 uri: "content://sms",
+                where_id: "_id",
                 numbers: &["bad-col"],
                 texts: &[],
             },
@@ -612,6 +629,7 @@ fn rejects_bad_uri_and_bad_column_without_sending_any_command() {
             phone.serial(),
             &Table {
                 uri: "content://sms",
+                where_id: "_id",
                 numbers: &[],
                 texts: &["a:b"],
             },
@@ -677,4 +695,85 @@ fn read_item_covers_success_empty_corrupt_once_always_refused_and_cut() {
     phone.set_cut_query("content://mms/part/cut", true);
     let err = read_item(&server, phone.serial(), "content://mms/part/cut").unwrap_err();
     assert!(matches!(err, Error::Lost(_)));
+}
+
+#[test]
+fn reads_calendar_attendees_with_qualified_where_id_and_refuses_plain_id() {
+    let phone = FakePhone::start();
+    let uri = "content://com.android.calendar/attendees";
+    phone.put_row(
+        uri,
+        &[
+            ("_id", Value::Int(1)),
+            ("event_id", Value::Int(10)),
+            (
+                "attendeeName",
+                Value::Text("Ada\nRow: 1 _id=2, attendeeName=fake".into()),
+            ),
+        ],
+    );
+    phone.put_row(
+        uri,
+        &[
+            ("_id", Value::Int(2)),
+            ("event_id", Value::Int(10)),
+            ("attendeeName", Value::Null),
+        ],
+    );
+    phone.put_row(
+        uri,
+        &[
+            ("_id", Value::Int(3)),
+            ("event_id", Value::Int(10)),
+            ("attendeeName", Value::Text("NULL".into())),
+        ],
+    );
+
+    let server = Server::new(phone.addr());
+    let err = read_table(
+        &server,
+        phone.serial(),
+        &Table {
+            uri,
+            where_id: "_id",
+            numbers: &["event_id"],
+            texts: &["attendeeName"],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Refused(msg) if msg == "Android would not let Moota read this list")
+    );
+
+    let rows = read_table(
+        &server,
+        phone.serial(),
+        &Table {
+            uri,
+            where_id: "Attendees._id",
+            numbers: &["event_id"],
+            texts: &["attendeeName"],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            Row {
+                id: 1,
+                numbers: vec![Some(10)],
+                texts: vec![Some("Ada\nRow: 1 _id=2, attendeeName=fake".into())],
+            },
+            Row {
+                id: 2,
+                numbers: vec![Some(10)],
+                texts: vec![None],
+            },
+            Row {
+                id: 3,
+                numbers: vec![Some(10)],
+                texts: vec![Some("NULL".into())],
+            },
+        ]
+    );
 }

@@ -270,6 +270,7 @@ fn read_sms(
         serial,
         &Table {
             uri: SMS_URI,
+            where_id: "_id",
             numbers: &["date", "type", "thread_id", "read"],
             texts: &["address", "body"],
         },
@@ -318,6 +319,7 @@ fn read_mms_rows(server: &Server, serial: &str) -> adb::Result<Vec<Row>> {
         serial,
         &Table {
             uri: MMS_URI,
+            where_id: "_id",
             numbers: &["date", "msg_box", "thread_id", "read", "m_type", "sub_cs"],
             texts: &["sub"],
         },
@@ -330,6 +332,7 @@ fn read_mms_parts(server: &Server, serial: &str) -> adb::Result<Vec<Row>> {
         serial,
         &Table {
             uri: MMS_PART_URI,
+            where_id: "_id",
             numbers: &["mid", "seq", "chset"],
             texts: &["ct", "name", "cl", "text"],
         },

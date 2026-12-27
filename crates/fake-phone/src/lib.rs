@@ -26,6 +26,7 @@ const CONTENT_READ_PREFIX: &[u8] = b"content read --uri ";
 const CONTENT_READ_SUM_SUFFIX: &[u8] = b" | sha256sum";
 const CANONICAL_ADDRESSES_URI: &str = "content://mms-sms/canonical-addresses";
 const CONVERSATIONS_URI: &str = "content://mms-sms/conversations?simple=true";
+const CALENDAR_ATTENDEES_URI: &str = "content://com.android.calendar/attendees";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -489,10 +490,20 @@ fn check_transport(shared: &Shared, serial: &[u8]) -> Option<String> {
 }
 
 enum WhereClause {
-    LessOrEqual(i64),
-    Equal(i64),
+    LessOrEqual {
+        id_col: String,
+        max: i64,
+    },
+    Equal {
+        id_col: String,
+        target: i64,
+    },
     ColumnEqual(String, i64),
-    LessOrEqualAndNull(i64, String),
+    LessOrEqualAndNull {
+        id_col: String,
+        max: i64,
+        col: String,
+    },
 }
 
 enum ParsedCommand {
@@ -575,29 +586,50 @@ fn parse_content_query(command: &[u8]) -> Option<ParsedCommand> {
     })
 }
 
+fn is_plain_column(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_id_column(name: &str) -> bool {
+    if name == "_id" {
+        return true;
+    }
+    name.strip_suffix("._id").is_some_and(is_plain_column)
+}
+
 fn parse_where(clause: &str) -> Option<WhereClause> {
-    if let Some(rest) = clause.strip_prefix("_id<=") {
-        if let Some((num_text, col_part)) = rest.split_once(" AND ") {
-            let max_id = parse_strict_i64(num_text)?;
-            let col = col_part.strip_suffix(" IS NULL")?;
-            if col.is_empty() || !col.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return None;
-            }
-            return Some(WhereClause::LessOrEqualAndNull(max_id, col.to_string()));
-        }
-        return Some(WhereClause::LessOrEqual(parse_strict_i64(rest)?));
-    }
-    if let Some(rest) = clause.strip_prefix("_id=") {
-        return Some(WhereClause::Equal(parse_strict_i64(rest)?));
-    }
-    if let Some((col, num_text)) = clause.split_once('=') {
-        if col.is_empty() || !col.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if let Some((lhs, rhs)) = clause.split_once("<=") {
+        if !is_id_column(lhs) {
             return None;
         }
-        return Some(WhereClause::ColumnEqual(
-            col.to_string(),
-            parse_strict_i64(num_text)?,
-        ));
+        if let Some((num_text, col_part)) = rhs.split_once(" AND ") {
+            let max = parse_strict_i64(num_text)?;
+            let col = col_part.strip_suffix(" IS NULL")?;
+            if !is_plain_column(col) {
+                return None;
+            }
+            return Some(WhereClause::LessOrEqualAndNull {
+                id_col: lhs.to_string(),
+                max,
+                col: col.to_string(),
+            });
+        }
+        return Some(WhereClause::LessOrEqual {
+            id_col: lhs.to_string(),
+            max: parse_strict_i64(rhs)?,
+        });
+    }
+    if let Some((col, num_text)) = clause.split_once('=') {
+        let target = parse_strict_i64(num_text)?;
+        if is_id_column(col) {
+            return Some(WhereClause::Equal {
+                id_col: col.to_string(),
+                target,
+            });
+        }
+        if is_plain_column(col) {
+            return Some(WhereClause::ColumnEqual(col.to_string(), target));
+        }
     }
     None
 }
@@ -756,11 +788,27 @@ fn handle_content_query(
         if state.refused_providers.contains(uri) {
             (cut, Vec::new(), provider_refusal(uri, "Permission Denial"))
         } else if let Some(table) = state.tables.get_mut(uri) {
+            let bad_where_id = match where_clause {
+                Some(WhereClause::LessOrEqual { id_col, .. })
+                | Some(WhereClause::Equal { id_col, .. })
+                | Some(WhereClause::LessOrEqualAndNull { id_col, .. }) => {
+                    // Android answers calendar/attendees from three joined tables, so an
+                    // unqualified `_id` in `--where` fails as ambiguous; `Attendees._id` works.
+                    if uri == CALENDAR_ATTENDEES_URI && id_col != "Attendees._id" {
+                        Some(format!("ambiguous column name: {id_col}"))
+                    } else if uri != CALENDAR_ATTENDEES_URI && id_col != "_id" {
+                        Some(format!("Invalid column {id_col}"))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
             let unknown_col = projection
                 .iter()
                 .find(|c| c.as_str() != "_id" && !table.columns.contains(*c))
                 .or_else(|| match where_clause {
-                    Some(WhereClause::LessOrEqualAndNull(_, col))
+                    Some(WhereClause::LessOrEqualAndNull { col, .. })
                     | Some(WhereClause::ColumnEqual(col, _))
                         if !table.columns.contains(col) =>
                     {
@@ -768,7 +816,9 @@ fn handle_content_query(
                     }
                     _ => None,
                 });
-            if let Some(col) = unknown_col {
+            if let Some(reason) = bad_where_id {
+                (cut, Vec::new(), provider_refusal(uri, &reason))
+            } else if let Some(col) = unknown_col {
                 (
                     cut,
                     Vec::new(),
@@ -802,12 +852,12 @@ fn handle_content_query(
                 for (&id, row) in ordered_rows {
                     let keep = match where_clause {
                         None => true,
-                        Some(WhereClause::LessOrEqual(max)) => id <= *max,
-                        Some(WhereClause::Equal(target)) => id == *target,
+                        Some(WhereClause::LessOrEqual { max, .. }) => id <= *max,
+                        Some(WhereClause::Equal { target, .. }) => id == *target,
                         Some(WhereClause::ColumnEqual(col, target)) => {
                             matches!(row.get(col), Some(Value::Int(n)) if *n == *target)
                         }
-                        Some(WhereClause::LessOrEqualAndNull(max, col)) => {
+                        Some(WhereClause::LessOrEqualAndNull { max, col, .. }) => {
                             id <= *max && matches!(row.get(col), None | Some(Value::Null))
                         }
                     };
@@ -1290,7 +1340,7 @@ mod tests {
         );
     }
 
-    fn run_shell_stdout(phone: &FakePhone, command: &str) -> String {
+    fn run_shell_output(phone: &FakePhone, command: &str) -> (String, String) {
         let mut stream = TcpStream::connect(phone.addr()).unwrap();
         let req = format!("host:transport:{}", phone.serial());
         write_hex_block(&mut stream, req.as_bytes()).unwrap();
@@ -1304,6 +1354,7 @@ mod tests {
         assert_eq!(&okay, b"OKAY");
 
         let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
         loop {
             let mut id = [0u8; 1];
             stream.read_exact(&mut id).unwrap();
@@ -1314,11 +1365,19 @@ mod tests {
             stream.read_exact(&mut data).unwrap();
             match id[0] {
                 1 => stdout.extend_from_slice(&data),
+                2 => stderr.extend_from_slice(&data),
                 3 => break,
                 _ => {}
             }
         }
-        String::from_utf8(stdout).unwrap()
+        (
+            String::from_utf8(stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        )
+    }
+
+    fn run_shell_stdout(phone: &FakePhone, command: &str) -> String {
+        run_shell_output(phone, command).0
     }
 
     #[test]
@@ -1363,5 +1422,59 @@ mod tests {
             out,
             "Row: 0 _id=9, recipient_ids=2\nRow: 1 _id=2, recipient_ids=1\n"
         );
+    }
+
+    #[test]
+    fn calendar_attendees_refuses_plain_id_and_accepts_qualified_id() {
+        let phone = FakePhone::start();
+        phone.put_row(
+            CALENDAR_ATTENDEES_URI,
+            &[
+                ("_id", Value::Int(1)),
+                ("attendeeName", Value::Text("Ada".into())),
+            ],
+        );
+        phone.put_row(
+            CALENDAR_ATTENDEES_URI,
+            &[("_id", Value::Int(2)), ("attendeeName", Value::Null)],
+        );
+
+        let (bad_out, bad_err) = run_shell_output(
+            &phone,
+            "content query --uri 'content://com.android.calendar/attendees' --user 0 --projection '_id:attendeeName' --where '_id<=2' --sort '_id ASC'",
+        );
+        assert!(bad_out.is_empty());
+        assert!(bad_err.contains("ambiguous column name: _id"));
+
+        let (bad_single_out, bad_single_err) = run_shell_output(
+            &phone,
+            "content query --uri 'content://com.android.calendar/attendees' --user 0 --projection '_id:attendeeName' --where '_id=1' --sort '_id ASC'",
+        );
+        assert!(bad_single_out.is_empty());
+        assert!(bad_single_err.contains("ambiguous column name: _id"));
+
+        let (range_out, range_err) = run_shell_output(
+            &phone,
+            "content query --uri 'content://com.android.calendar/attendees' --user 0 --projection '_id:attendeeName' --where 'Attendees._id<=2' --sort '_id ASC'",
+        );
+        assert!(range_err.is_empty());
+        assert_eq!(
+            range_out,
+            "Row: 0 _id=1, attendeeName=Ada\nRow: 1 _id=2, attendeeName=NULL\n"
+        );
+
+        let (single_out, single_err) = run_shell_output(
+            &phone,
+            "content query --uri 'content://com.android.calendar/attendees' --user 0 --projection '_id:attendeeName' --where 'Attendees._id=1' --sort '_id ASC'",
+        );
+        assert!(single_err.is_empty());
+        assert_eq!(single_out, "Row: 0 _id=1, attendeeName=Ada\n");
+
+        let (null_out, null_err) = run_shell_output(
+            &phone,
+            "content query --uri 'content://com.android.calendar/attendees' --user 0 --projection '_id' --where 'Attendees._id<=2 AND attendeeName IS NULL' --sort '_id ASC'",
+        );
+        assert!(null_err.is_empty());
+        assert_eq!(null_out, "Row: 0 _id=2\n");
     }
 }
