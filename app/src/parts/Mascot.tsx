@@ -28,17 +28,20 @@ export const MASCOT_URLS: Record<MascotPose, string> = {
 
 export interface MascotProps {
   pose: MascotPose;
+  size?: 160 | 220;
 }
 
-export function Mascot({ pose }: MascotProps) {
+export function Mascot({ pose, size = 160 }: MascotProps) {
+  const isLarge = size === 220;
+  const height = isLarge ? 209 : 152;
   return (
-    <div className={styles.frame}>
+    <div className={isLarge ? `${styles.frame} ${styles.large}` : styles.frame}>
       <img
         className={styles.image}
         src={MASCOT_URLS[pose]}
         alt=""
-        width={160}
-        height={152}
+        width={size}
+        height={height}
         draggable={false}
       />
     </div>

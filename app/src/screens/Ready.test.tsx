@@ -52,7 +52,11 @@ describe("Ready", () => {
       screen.getByRole("heading", { level: 1, name: "Ready to back up Pixel 8" }),
     ).toBeTruthy();
     expect(screen.getByRole("checkbox", { name: /Photos/ })).toBeTruthy();
+    expect(screen.getByText("10 photos")).toBeTruthy();
+    expect(screen.getByText("1 MB")).toBeTruthy();
     expect(screen.getByRole("checkbox", { name: /Videos/ })).toBeTruthy();
+    expect(screen.getByText("2 videos")).toBeTruthy();
+    expect(screen.getByText("5 MB")).toBeTruthy();
     expect(screen.getByText("/Users/me/Moota/Pixel 8")).toBeTruthy();
     expect(screen.getByText(/Last backup:.*did not finish/)).toBeTruthy();
 

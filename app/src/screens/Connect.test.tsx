@@ -50,7 +50,7 @@ describe("Connect", () => {
   });
 
   it("shows unauthorized and offline guidance", () => {
-    const { rerender } = render(
+    const { rerender, container } = render(
       <Connect
         step="connect"
         status={{ state: "unauthorized" }}
@@ -59,7 +59,15 @@ describe("Connect", () => {
         {...connectHandlers()}
       />,
     );
-    expect(screen.getByText("Unlock the phone and tap Allow")).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Tap Allow on your phone" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Unlock the phone and tap Allow, so this computer can read it.",
+      ),
+    ).toBeTruthy();
+    expect(container.textContent).not.toMatch(/connector/i);
 
     rerender(
       <Connect
@@ -108,9 +116,9 @@ describe("Connect", () => {
     expect(handlers.onChoosePhone).toHaveBeenCalledWith("AAAA1111");
   });
 
-  it("offers to download Google's phone connector and handles progress and stop", () => {
+  it("offers to download Google's tool without a guessed size and handles progress and stop", () => {
     const handlers = connectHandlers();
-    const { rerender } = render(
+    const { rerender, container } = render(
       <Connect
         step="connect"
         status={{ state: "noTool" }}
@@ -121,9 +129,12 @@ describe("Connect", () => {
     );
 
     expect(
-      screen.getByText(/Google's small phone connector.*comes from Google/i),
+      screen.getByText(
+        "Moota needs a small free tool from Google to read your phone.",
+      ),
     ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Download it" }));
+    expect(container.textContent).not.toMatch(/connector|\bMB\b|\bGB\b|\bKB\b/i);
+    fireEvent.click(screen.getByRole("button", { name: "Download from Google" }));
     expect(handlers.onDownloadTool).toHaveBeenCalledTimes(1);
 
     rerender(
@@ -136,9 +147,12 @@ describe("Connect", () => {
       />,
     );
 
-    const unknownBar = screen.getByRole("progressbar");
+    const unknownBar = screen.getByRole("progressbar", {
+      name: "Downloading Google's tool",
+    });
     expect(unknownBar.hasAttribute("aria-valuenow")).toBe(false);
     expect(screen.queryByText(/%/)).toBeNull();
+    expect(container.textContent).not.toMatch(/connector/i);
 
     rerender(
       <Connect
@@ -150,9 +164,11 @@ describe("Connect", () => {
       />,
     );
 
-    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe(
-      "50",
-    );
+    expect(
+      screen
+        .getByRole("progressbar", { name: "Downloading Google's tool" })
+        .getAttribute("aria-valuenow"),
+    ).toBe("50");
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     expect(handlers.onStopDownload).toHaveBeenCalledTimes(1);
   });
@@ -218,6 +234,6 @@ describe("Connect", () => {
         {...connectHandlers()}
       />,
     );
-    expect(container.textContent).not.toMatch(/erase|safe to erase|\badb\b|\bserial\b|\bsha\b|\bsync\b|\bscan\b|\bapi\b/i);
+    expect(container.textContent).not.toMatch(/connector|erase|safe to erase|\badb\b|\bserial\b|\bsha\b|\bsync\b|\bscan\b|\bapi\b/i);
   });
 });

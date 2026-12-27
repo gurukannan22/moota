@@ -134,12 +134,20 @@ counts after it is checked and moved into place.
 White window, one picture, a few tiles, one main button. Moota the elephant runs along the cable
 from phone to laptop, in the outfit for the kind of file being copied (`assets/mascot`).
 
-1. **Connect**: waits for a phone and moves on by itself; steps for turning on USB debugging.
+1. **Connect**: waits for a phone and moves on by itself; steps for turning on USB debugging; when
+   permission is needed, asks to tap Allow on the phone; when Google's tool is missing, offers
+   "Download from Google" without guessing a size.
 2. **Ready**: what was found, by kind, all selected; where it will be saved; Back up everything.
-3. **Copying**: what is being copied, percentage, time left; Pause. Cable out: the unplugged mascot
-   and "Plug it back in and it carries on", then it does.
-4. **Finished**: how much was copied and checked; anything that failed or was refused; apps whose
-   data Android keeps locked, with steps. Never says a phone is safe to erase while any is listed.
+   Private Android folders and unreadable storage are shown separately.
+3. **Copying**: Moota runs along the cable between phone and laptop (the cable is the progress bar,
+   filled with `scaleX`); what is being copied, percentage, counts (`X of Y files`), time left;
+   Pause. Cable out: the unplugged mascot, a visible gap and plug at the phone end, and
+   "Plug it back in and it carries on" (or the Tap Allow prompt if permission is needed).
+4. **Finished**: how much was copied and checked (omitting zero counts, or "Nothing new to copy");
+   a calm notice directly under the summary about what is not included; anything skipped, failed,
+   kept private, or left out; from step 2, apps whose data Android keeps locked, with steps. Never
+   says a phone is safe to erase while any is listed. Offers
+   "Open backup folder" and "Back up again" (unfinished puts "Back up again" first).
 5. **Restore**: pick a backup and a phone, choose what to put back.
 6. **Backups**: open one, search, preview, export chats, find duplicates.
 

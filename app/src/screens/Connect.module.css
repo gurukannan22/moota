@@ -11,7 +11,14 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: var(--space-6) var(--space-8) var(--space-4);
+  padding: var(--space-6) var(--space-8);
+  display: flex;
+  flex-direction: column;
+}
+
+.center {
+  margin: auto 0;
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -113,10 +120,10 @@
   overflow-wrap: anywhere;
 }
 
-.footer {
-  flex-shrink: 0;
-  padding: var(--space-4) var(--space-8) var(--space-6);
+.actions {
+  margin-top: calc(var(--space-8) - var(--space-4));
   display: flex;
   justify-content: center;
+  flex-wrap: wrap;
   gap: var(--space-3);
 }

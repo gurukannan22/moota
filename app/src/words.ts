@@ -35,6 +35,27 @@ export function formatCount(n: number, one: string, many: string): string {
   return `${NUMBER_FORMAT.format(n)} ${label}`;
 }
 
+export function formatProgressCount(
+  done: number,
+  total: number,
+  one: string,
+  many: string,
+): string {
+  const label = total === 1 ? one : many;
+  return `${NUMBER_FORMAT.format(done)} of ${NUMBER_FORMAT.format(total)} ${label}`;
+}
+
+export function friendlyReason(reason: string): string {
+  if (reason === "Permission denied") {
+    return "Android would not let Moota read it";
+  }
+  const first = reason.charAt(0);
+  if (first.length === 0) {
+    return "";
+  }
+  return first.toUpperCase() + reason.slice(1);
+}
+
 export function formatTimeLeft(seconds: number | null): string {
   if (seconds === null || !Number.isFinite(seconds) || seconds < 0) {
     return "Working out the time left";

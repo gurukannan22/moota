@@ -28,6 +28,13 @@ describe("Mascot", () => {
     expect(img?.getAttribute("height")).toBe("152");
   });
 
+  it("supports the large 220px size", () => {
+    const { container } = render(<Mascot pose="ready" size={220} />);
+    const img = container.querySelector("img");
+    expect(img?.getAttribute("width")).toBe("220");
+    expect(img?.getAttribute("height")).toBe("209");
+  });
+
   it("changes src only when the pose changes", () => {
     const { container, rerender } = render(<Mascot pose="photos" />);
     const img = container.querySelector("img");

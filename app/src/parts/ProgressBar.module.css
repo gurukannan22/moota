@@ -8,10 +8,12 @@
 }
 
 .fill {
+  width: 100%;
   height: 100%;
   background: var(--teal);
   border-radius: var(--radius-pill);
-  transition: width 120ms linear;
+  transform-origin: left center;
+  transition: transform 120ms linear;
 }
 
 .indeterminate {

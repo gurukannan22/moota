@@ -7,6 +7,18 @@
   justify-content: center;
 }
 
+.large {
+  width: 220px;
+  height: 209px;
+}
+
+@media (max-height: 599px) {
+  .large {
+    width: 160px;
+    height: 152px;
+  }
+}
+
 .image {
   width: 100%;
   height: 100%;

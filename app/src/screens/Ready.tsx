@@ -108,7 +108,9 @@ export function Ready({
                 <span className={styles.tileText}>
                   <span className={styles.tileName}>{kindName(item.kind)}</span>
                   <span className={styles.tileMeta}>
-                    {formatKindCount(item.kind, item.files)} ·{" "}
+                    {formatKindCount(item.kind, item.files)}
+                  </span>
+                  <span className={styles.tileSize}>
                     {formatBytes(item.bytes)}
                   </span>
                 </span>

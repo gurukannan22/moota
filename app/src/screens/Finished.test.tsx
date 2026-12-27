@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { BackupReport } from "../api";
 import { Finished } from "./Finished";
@@ -19,11 +19,30 @@ function cleanReport(): BackupReport {
   };
 }
 
+function createDeferred<T>() {
+  let resolveFn: (value: T) => void = () => {
+    throw new Error("Deferred not initialized");
+  };
+  const promise = new Promise<T>((resolve) => {
+    resolveFn = resolve;
+  });
+  return { promise, resolve: resolveFn };
+}
+
+function okOpen() {
+  return vi.fn<() => Promise<string | null>>(() => Promise.resolve(null));
+}
+
 describe("Finished", () => {
-  it("shows the done mascot and clean heading when everything was copied", () => {
+  it("shows done mascot, Open backup folder first, and omits zero counts", () => {
+    const onOpenFolder = okOpen();
     const onStartOver = vi.fn<() => void>();
     const { container } = render(
-      <Finished report={cleanReport()} onStartOver={onStartOver} />,
+      <Finished
+        report={{ ...cleanReport(), alreadyHad: 0 }}
+        onOpenFolder={onOpenFolder}
+        onStartOver={onStartOver}
+      />,
     );
 
     expect(
@@ -33,22 +52,116 @@ describe("Finished", () => {
       "moota-done.svg",
     );
     expect(screen.getByText(/7 files copied and checked/)).toBeTruthy();
-    expect(screen.getByText("3 files already there")).toBeTruthy();
+    expect(screen.queryByText(/already there/)).toBeNull();
     expect(screen.getByText("/Users/me/Moota/Pixel 8")).toBeTruthy();
-    expect(container.textContent).not.toMatch(/erase|safe to erase/i);
+    expect(container.textContent).not.toMatch(/connector|erase|safe to erase/i);
     expect(container.textContent).not.toMatch(/\badb\b|\bserial\b|\bsha\b|\bsync\b|\bscan\b|\bapi\b/i);
+
+    const buttons = screen.getAllByRole("button").map((btn) => btn.textContent);
+    expect(buttons).toEqual(["Open backup folder", "Back up again"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open backup folder" }));
+    expect(onOpenFolder).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole("button", { name: "Back up again" }));
     expect(onStartOver).toHaveBeenCalledTimes(1);
   });
 
-  it("is not clean when any file failed", () => {
+  it("shows Nothing new to copy only when finished cleanly with existing files", () => {
+    const nothingNewReport: BackupReport = {
+      ...cleanReport(),
+      copied: 0,
+      copiedBytes: 0,
+      alreadyHad: 199,
+    };
+    const { rerender } = render(
+      <Finished
+        report={nothingNewReport}
+        onOpenFolder={okOpen()}
+        onStartOver={vi.fn<() => void>()}
+      />,
+    );
+
+    expect(screen.getByText("Nothing new to copy")).toBeTruthy();
+    expect(screen.queryByText("No new files were copied")).toBeNull();
+    expect(screen.getByText("199 files already there")).toBeTruthy();
+    expect(screen.queryByText(/copied and checked/)).toBeNull();
+
+    const notNothingNewCases: BackupReport[] = [
+      { ...nothingNewReport, finished: false },
+      {
+        ...nothingNewReport,
+        failed: [{ path: "Internal/a.jpg", reason: "Read error" }],
+      },
+      {
+        ...nothingNewReport,
+        skipped: ["SD card (/storage/1234-5678): I/O error"],
+      },
+      { ...nothingNewReport, alreadyHad: 0 },
+    ];
+    for (const report of notNothingNewCases) {
+      rerender(
+        <Finished
+          report={report}
+          onOpenFolder={okOpen()}
+          onStartOver={vi.fn<() => void>()}
+        />,
+      );
+      expect(screen.getByText("No new files were copied")).toBeTruthy();
+      expect(screen.queryByText("Nothing new to copy")).toBeNull();
+    }
+  });
+
+  it("disables Open backup folder while running, shows errors, and clears them on retry", async () => {
+    const first = createDeferred<string | null>();
+    const onOpenFolder = vi
+      .fn<() => Promise<string | null>>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(null);
+
+    render(
+      <Finished
+        report={cleanReport()}
+        onOpenFolder={onOpenFolder}
+        onStartOver={vi.fn<() => void>()}
+      />,
+    );
+
+    const button = screen.getByRole("button", { name: "Open backup folder" });
+    fireEvent.click(button);
+    expect(button.hasAttribute("disabled")).toBe(true);
+
+    act(() => {
+      first.resolve("The backup folder is not there any more.");
+    });
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(
+      screen.getByText("The backup folder is not there any more."),
+    ).toBeTruthy();
+    expect(button.hasAttribute("disabled")).toBe(false);
+
+    fireEvent.click(button);
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    expect(onOpenFolder).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows failed path and friendly reason on separate lines with no dash, and places the notice before lists", () => {
     const report: BackupReport = {
       ...cleanReport(),
-      failed: [{ path: "Internal/DCIM/bad.jpg", reason: "Refused" }],
+      failed: [
+        { path: "Internal/DCIM/bad.jpg", reason: "Permission denied" },
+        { path: "Internal/DCIM/other.jpg", reason: "Read error" },
+      ],
     };
     const { container } = render(
-      <Finished report={report} onStartOver={vi.fn<() => void>()} />,
+      <Finished
+        report={report}
+        onOpenFolder={okOpen()}
+        onStartOver={vi.fn<() => void>()}
+      />,
     );
 
     expect(
@@ -64,7 +177,23 @@ describe("Finished", () => {
       "moota-ready.svg",
     );
     expect(screen.getByText("Internal/DCIM/bad.jpg")).toBeTruthy();
-    expect(screen.getByText(/Refused/)).toBeTruthy();
+    expect(
+      screen.getByText("Android would not let Moota read it"),
+    ).toBeTruthy();
+    expect(screen.getByText("Read error")).toBeTruthy();
+    expect(screen.queryByText(/—/)).toBeNull();
+
+    const notice = screen.getByText(/This backup does not include messages/);
+    const failedHeading = screen.getByRole("heading", {
+      level: 2,
+      name: "Could not copy (2 files)",
+    });
+    expect(
+      Boolean(
+        notice.compareDocumentPosition(failedHeading) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
     expect(container.textContent).not.toMatch(/erase|safe to erase/i);
   });
 
@@ -74,18 +203,16 @@ describe("Finished", () => {
       refused: ["find: /storage/emulated/0/Android/data: Permission denied"],
     };
     const { container } = render(
-      <Finished report={report} onStartOver={vi.fn<() => void>()} />,
+      <Finished
+        report={report}
+        onOpenFolder={okOpen()}
+        onStartOver={vi.fn<() => void>()}
+      />,
     );
 
     expect(
       screen.queryByRole("heading", { name: "Your files are backed up" }),
     ).toBeNull();
-    expect(
-      screen.getByRole("heading", {
-        level: 1,
-        name: "Backed up, except for some files",
-      }),
-    ).toBeTruthy();
     expect(screen.getByText("Kept private by Android (1 place)")).toBeTruthy();
     expect(screen.getByText("/storage/emulated/0/Android/data")).toBeTruthy();
     expect(screen.queryByText(/find:/)).toBeNull();
@@ -98,18 +225,16 @@ describe("Finished", () => {
       skipped: ["SD card (/storage/1234-5678): Permission denied"],
     };
     const { container } = render(
-      <Finished report={report} onStartOver={vi.fn<() => void>()} />,
+      <Finished
+        report={report}
+        onOpenFolder={okOpen()}
+        onStartOver={vi.fn<() => void>()}
+      />,
     );
 
     expect(
       screen.queryByRole("heading", { name: "Your files are backed up" }),
     ).toBeNull();
-    expect(
-      screen.getByRole("heading", {
-        level: 1,
-        name: "Backed up, except for some files",
-      }),
-    ).toBeTruthy();
     expect(screen.getByText("Storage Moota could not read (1)")).toBeTruthy();
     expect(
       screen.getByText("SD card (/storage/1234-5678): Permission denied"),
@@ -123,7 +248,11 @@ describe("Finished", () => {
       leftOut: [{ kind: "videos", files: 4, bytes: 12_000_000 }],
     };
     const { container } = render(
-      <Finished report={report} onStartOver={vi.fn<() => void>()} />,
+      <Finished
+        report={report}
+        onOpenFolder={okOpen()}
+        onStartOver={vi.fn<() => void>()}
+      />,
     );
 
     expect(
@@ -142,7 +271,13 @@ describe("Finished", () => {
       failed: [{ path: "Internal/a.jpg", reason: "Refused" }],
       skipped: ["SD card (/storage/1234-5678): I/O error"],
     };
-    render(<Finished report={report} onStartOver={vi.fn<() => void>()} />);
+    render(
+      <Finished
+        report={report}
+        onOpenFolder={okOpen()}
+        onStartOver={vi.fn<() => void>()}
+      />,
+    );
 
     const titles = screen
       .getAllByRole("heading", { level: 2 })
@@ -155,13 +290,17 @@ describe("Finished", () => {
     ]);
   });
 
-  it("does not claim backed up when finished is false and tells how to carry on", () => {
+  it("puts Back up again first when finished is false and does not claim backed up", () => {
     const report: BackupReport = {
       ...cleanReport(),
       finished: false,
     };
     const { container } = render(
-      <Finished report={report} onStartOver={vi.fn<() => void>()} />,
+      <Finished
+        report={report}
+        onOpenFolder={okOpen()}
+        onStartOver={vi.fn<() => void>()}
+      />,
     );
 
     expect(
@@ -175,9 +314,8 @@ describe("Finished", () => {
         "Back up again to carry on. Files already copied will not be copied twice.",
       ),
     ).toBeTruthy();
-    expect(
-      screen.queryByRole("heading", { name: "Your files are backed up" }),
-    ).toBeNull();
+    const buttons = screen.getAllByRole("button").map((btn) => btn.textContent);
+    expect(buttons).toEqual(["Back up again", "Open backup folder"]);
     expect(container.textContent).not.toMatch(/backed up/i);
     expect(container.textContent).not.toMatch(/erase|safe to erase/i);
   });
@@ -190,6 +328,7 @@ describe("Finished", () => {
     const { rerender } = render(
       <Finished
         report={{ ...cleanReport(), refused }}
+        onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
     );
@@ -205,6 +344,7 @@ describe("Finished", () => {
     rerender(
       <Finished
         report={{ ...cleanReport(), refused: manyRefused }}
+        onOpenFolder={okOpen()}
         onStartOver={vi.fn<() => void>()}
       />,
     );

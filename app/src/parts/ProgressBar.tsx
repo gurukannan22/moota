@@ -19,9 +19,13 @@ export function ProgressBar({ label, value }: ProgressBarProps) {
       aria-valuenow={clamped}
     >
       {clamped === undefined ? (
-        <div className={styles.indeterminate} />
+        <div key="indeterminate" className={styles.indeterminate} />
       ) : (
-        <div className={styles.fill} style={{ width: `${clamped}%` }} />
+        <div
+          key="determinate"
+          className={styles.fill}
+          style={{ transform: `scaleX(${clamped / 100})` }}
+        />
       )}
     </div>
   );

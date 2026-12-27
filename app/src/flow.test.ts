@@ -113,6 +113,9 @@ function makeFakeApi(): FakeApiHarness {
   const checkFolder = vi
     .fn<Api["checkFolder"]>()
     .mockResolvedValue(sampleDest);
+  const openBackupFolder = vi
+    .fn<Api["openBackupFolder"]>()
+    .mockResolvedValue(undefined);
   const stopAndClose = vi.fn<Api["stopAndClose"]>().mockResolvedValue(undefined);
   const onProgress = vi.fn<Api["onProgress"]>((handler) => {
     progressHandler = handler;
@@ -135,6 +138,7 @@ function makeFakeApi(): FakeApiHarness {
     suggestFolder,
     chooseFolder,
     checkFolder,
+    openBackupFolder,
     stopAndClose,
     onProgress,
     onToolProgress,

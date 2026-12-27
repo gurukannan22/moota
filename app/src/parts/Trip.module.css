@@ -1,0 +1,141 @@
+.scene {
+  --moota-size: 220px;
+  position: relative;
+  width: 100%;
+  max-width: 600px;
+  display: flex;
+  flex-direction: column;
+  overflow-x: clip;
+}
+
+@media (max-height: 599px) {
+  .scene {
+    --moota-size: 160px;
+  }
+}
+
+.lane {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  /* 58px reaches from the top of the 90px ground row to the cable's top edge (32px up);
+     the mascot's feet sit about 4.75% of --moota-size above the SVG's bottom edge. */
+  margin-bottom: calc(-58px - var(--moota-size) * 0.0475);
+  pointer-events: none;
+}
+
+.runner {
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+
+.preparing {
+  transform: translateX(0);
+  opacity: 1;
+}
+
+.running {
+  animation: trip-run 6s linear infinite;
+}
+
+.paused,
+.unplugged {
+  transform: translateX(calc(50% - (var(--moota-size) / 2)));
+  opacity: 1;
+}
+
+@keyframes trip-run {
+  0% {
+    transform: translateX(0);
+    opacity: 0;
+  }
+  6% {
+    opacity: 1;
+  }
+  94% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(calc(100% - var(--moota-size)));
+    opacity: 0;
+  }
+}
+
+.groundRow {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-end;
+  width: 100%;
+  border-bottom: 2px solid var(--track);
+}
+
+.phone {
+  width: 56px;
+  height: 88px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.laptop {
+  width: 120px;
+  height: 76px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.cableArea {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding-bottom: 18px;
+}
+
+.cableAreaUnplugged {
+  padding-left: 24px;
+}
+
+.plug {
+  width: 20px;
+  height: 18px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 12px;
+  background: var(--track);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+
+.trackUnplugged {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.fill {
+  width: 100%;
+  height: 100%;
+  background: var(--teal);
+  border-radius: var(--radius-pill);
+  transform-origin: left center;
+  transition: transform 120ms linear;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .running {
+    animation: none;
+    transform: translateX(calc(50% - (var(--moota-size) / 2)));
+    opacity: 1;
+  }
+
+  .fill {
+    transition: none;
+  }
+}

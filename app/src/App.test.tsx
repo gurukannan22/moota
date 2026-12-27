@@ -74,6 +74,7 @@ function createFakeApi(overrides: Partial<Api> = {}) {
     checkFolder: vi.fn<Api["checkFolder"]>(() =>
       Promise.reject(new Error("unexpected check")),
     ),
+    openBackupFolder: vi.fn<Api["openBackupFolder"]>(() => Promise.resolve()),
     stopAndClose: vi.fn<Api["stopAndClose"]>(() => Promise.resolve()),
     onProgress: vi.fn<Api["onProgress"]>((cb) => {
       progressHandler = cb;
@@ -276,7 +277,44 @@ describe("App", () => {
       name: "Your files are backed up",
     });
     expect(document.activeElement).toBe(finishedHeading);
-    expect(container.textContent).not.toMatch(/erase|safe to erase/i);
+    fireEvent.click(screen.getByRole("button", { name: "Open backup folder" }));
+    expect(fake.api.openBackupFolder).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toMatch(/connector|erase|safe to erase/i);
+  });
+
+  it("announces Tap Allow on your phone and Downloading Google's tool in the live region", async () => {
+    const fake = createFakeApi({
+      phoneStatus: vi.fn<Api["phoneStatus"]>(() =>
+        Promise.resolve({ state: "unauthorized" }),
+      ),
+    });
+    const first = render(<App api={fake.api} />);
+
+    await screen.findByRole("heading", { name: "Tap Allow on your phone" });
+    expect(screen.getByRole("status").textContent).toBe(
+      "Tap Allow on your phone",
+    );
+    first.unmount();
+
+    const downloadDeferred = createDeferred<void>();
+    const fakeNoTool = createFakeApi({
+      phoneStatus: vi.fn<Api["phoneStatus"]>(() =>
+        Promise.resolve({ state: "noTool" }),
+      ),
+      downloadTool: vi.fn<Api["downloadTool"]>(() => downloadDeferred.promise),
+    });
+    const second = render(<App api={fakeNoTool.api} />);
+    await screen.findByRole("button", { name: "Download from Google" });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Download from Google" }),
+    );
+    expect(screen.getByRole("status").textContent).toBe(
+      "Downloading Google's tool",
+    );
+    second.unmount();
   });
 
   it("sends pause only once when Pause is clicked and keeps the close dialog open when the job ends", async () => {

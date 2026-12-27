@@ -1,11 +1,10 @@
 import type { FlowState } from "../flow";
 import { Button } from "../parts/Button";
-import { Mascot } from "../parts/Mascot";
-import { ProgressBar } from "../parts/ProgressBar";
+import { Trip } from "../parts/Trip";
 import {
   copyingWords,
   formatBytes,
-  formatCount,
+  formatProgressCount,
   formatTimeLeft,
   percent,
 } from "../words";
@@ -39,66 +38,92 @@ export function Copying({
     return (
       <section className={styles.screen}>
         <div className={styles.body}>
-          <Mascot pose="paused" />
-          <h1 tabIndex={-1}>Paused</h1>
-          {progress !== null ? (
-            <div className={styles.progressBlock}>
-              <ProgressBar label="Backup progress" value={pct} />
-              <div className={styles.progressRow}>
-                <span>
-                  {formatCount(progress.doneFiles, "file", "files")} of{" "}
-                  {formatCount(progress.totalFiles, "file", "files")} done
-                </span>
-                {pct !== undefined ? (
-                  <span className={styles.percent}>{pct}%</span>
-                ) : null}
+          <div className={styles.center}>
+            <Trip
+              mode="paused"
+              pose="paused"
+              label="Backup progress"
+              value={pct}
+            />
+            <h1 tabIndex={-1}>Paused</h1>
+            {progress !== null ? (
+              <div className={styles.stats}>
+                <div className={styles.progressRow}>
+                  {pct !== undefined ? (
+                    <span className={styles.percent}>{pct}%</span>
+                  ) : null}
+                  <span>
+                    {formatProgressCount(
+                      progress.doneFiles,
+                      progress.totalFiles,
+                      "file",
+                      "files",
+                    )}{" "}
+                    done
+                  </span>
+                </div>
+                <p className={styles.meta}>
+                  {formatBytes(progress.doneBytes)} of{" "}
+                  {formatBytes(progress.totalBytes)}
+                </p>
               </div>
-              <p className={styles.meta}>
-                {formatBytes(progress.doneBytes)} of{" "}
-                {formatBytes(progress.totalBytes)}
-              </p>
+            ) : (
+              <p className={styles.lead}>What was already copied is safe.</p>
+            )}
+            <div className={styles.actions}>
+              <Button variant="primary" onClick={onResume}>
+                Carry on
+              </Button>
+              <Button variant="secondary" onClick={onStartOver}>
+                Go back to the start
+              </Button>
             </div>
-          ) : (
-            <p className={styles.lead}>What was already copied is safe.</p>
-          )}
-        </div>
-        <div className={styles.footer}>
-          <Button variant="primary" onClick={onResume}>
-            Carry on
-          </Button>
-          <Button variant="secondary" onClick={onStartOver}>
-            Go back to the start
-          </Button>
+          </div>
         </div>
       </section>
     );
   }
 
   if (state.step === "unplugged") {
-    const statusText =
-      state.status?.state === "unauthorized"
-        ? "Unlock the phone and tap Allow"
-        : state.status?.state === "offline"
-          ? "Unplug the cable and plug it in again"
-          : "Plug it back in and it carries on";
+    const needsPermission = state.status?.state === "unauthorized";
+    const heading = needsPermission
+      ? "Tap Allow on your phone"
+      : "The cable came out";
+    const statusText = needsPermission
+      ? "Unlock the phone and tap Allow, so this computer can read it."
+      : state.status?.state === "offline"
+        ? "Unplug the cable and plug it in again"
+        : "Plug it back in and it carries on";
 
     return (
       <section className={styles.screen}>
         <div className={styles.body}>
-          <Mascot pose="unplugged" />
-          <h1 tabIndex={-1}>The cable came out</h1>
-          <p className={styles.lead}>{statusText}</p>
-          {progress !== null ? (
-            <p className={styles.meta}>
-              {formatCount(progress.doneFiles, "file", "files")} of{" "}
-              {formatCount(progress.totalFiles, "file", "files")} done
-            </p>
-          ) : null}
-        </div>
-        <div className={styles.footer}>
-          <Button variant="secondary" onClick={onStartOver}>
-            Go back to the start
-          </Button>
+          <div className={styles.center}>
+            <Trip
+              mode="unplugged"
+              pose="unplugged"
+              label="Backup progress"
+              value={pct}
+            />
+            <h1 tabIndex={-1}>{heading}</h1>
+            <p className={styles.lead}>{statusText}</p>
+            {progress !== null ? (
+              <p className={styles.meta}>
+                {formatProgressCount(
+                  progress.doneFiles,
+                  progress.totalFiles,
+                  "file",
+                  "files",
+                )}{" "}
+                done
+              </p>
+            ) : null}
+            <div className={styles.actions}>
+              <Button variant="secondary" onClick={onStartOver}>
+                Go back to the start
+              </Button>
+            </div>
+          </div>
         </div>
       </section>
     );
@@ -110,36 +135,50 @@ export function Copying({
   return (
     <section className={styles.screen}>
       <div className={styles.body}>
-        <Mascot pose={progress !== null ? progress.kind : "ready"} />
-        <h1 tabIndex={-1}>{heading}</h1>
-        <div className={styles.progressBlock}>
-          <ProgressBar label={heading} value={pct} />
-          {progress !== null ? (
-            <>
-              <div className={styles.progressRow}>
-                <span>
-                  {formatCount(progress.doneFiles, "file", "files")} of{" "}
-                  {formatCount(progress.totalFiles, "file", "files")} ·{" "}
-                  {formatBytes(progress.doneBytes)} of{" "}
-                  {formatBytes(progress.totalBytes)}
-                </span>
-                {pct !== undefined ? (
-                  <span className={styles.percent}>{pct}%</span>
-                ) : null}
-              </div>
-              <p className={styles.meta}>
-                {formatTimeLeft(progress.secondsLeft)}
-              </p>
-            </>
-          ) : (
-            <p className={styles.meta}>Working out what needs to be copied</p>
-          )}
+        <div className={styles.center}>
+          <Trip
+            mode={progress !== null ? "running" : "preparing"}
+            pose={progress !== null ? progress.kind : "ready"}
+            label={heading}
+            value={pct}
+          />
+          <h1 tabIndex={-1}>{heading}</h1>
+          <div className={styles.stats}>
+            {progress !== null ? (
+              <>
+                <div className={styles.progressRow}>
+                  {pct !== undefined ? (
+                    <span className={styles.percent}>{pct}%</span>
+                  ) : null}
+                  <span>
+                    {formatProgressCount(
+                      progress.doneFiles,
+                      progress.totalFiles,
+                      "file",
+                      "files",
+                    )}{" "}
+                    · {formatBytes(progress.doneBytes)} of{" "}
+                    {formatBytes(progress.totalBytes)}
+                  </span>
+                </div>
+                <p className={styles.meta}>
+                  {formatTimeLeft(progress.secondsLeft)}
+                </p>
+              </>
+            ) : (
+              <p className={styles.meta}>Working out what needs to be copied</p>
+            )}
+          </div>
+          <div className={styles.actions}>
+            <Button
+              variant="secondary"
+              disabled={state.pausing}
+              onClick={onPause}
+            >
+              {state.pausing ? "Pausing" : "Pause"}
+            </Button>
+          </div>
         </div>
-      </div>
-      <div className={styles.footer}>
-        <Button variant="secondary" disabled={state.pausing} onClick={onPause}>
-          {state.pausing ? "Pausing" : "Pause"}
-        </Button>
       </div>
     </section>
   );

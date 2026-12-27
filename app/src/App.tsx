@@ -16,9 +16,13 @@ export interface AppProps {
 function getLiveMessage(state: FlowState): string {
   switch (state.step) {
     case "connect":
-      return state.download !== null
-        ? "Downloading Google's phone connector"
-        : "Connect your phone";
+      if (state.download !== null) {
+        return "Downloading Google's tool";
+      }
+      if (state.status?.state === "unauthorized") {
+        return "Tap Allow on your phone";
+      }
+      return "Connect your phone";
     case "scanning":
       return "Looking through your phone";
     case "ready":
@@ -44,7 +48,9 @@ function getLiveMessage(state: FlowState): string {
     case "paused":
       return "Paused";
     case "unplugged":
-      return "The cable came out";
+      return state.status?.state === "unauthorized"
+        ? "Tap Allow on your phone"
+        : "The cable came out";
     case "finished":
       return finishedHeading(state.report);
     case "problem":
@@ -77,6 +83,15 @@ export function App({ api = realApi }: AppProps) {
   const handleStopAndClose = useCallback(async (): Promise<string | null> => {
     try {
       await api.stopAndClose();
+      return null;
+    } catch (err: unknown) {
+      return toAppError(err).message;
+    }
+  }, [api]);
+
+  const handleOpenFolder = useCallback(async (): Promise<string | null> => {
+    try {
+      await api.openBackupFolder();
       return null;
     } catch (err: unknown) {
       return toAppError(err).message;
@@ -130,7 +145,11 @@ export function App({ api = realApi }: AppProps) {
             onStartOver={flow.startOver}
           />
         ) : state.step === "finished" ? (
-          <Finished report={state.report} onStartOver={flow.startOver} />
+          <Finished
+            report={state.report}
+            onOpenFolder={handleOpenFolder}
+            onStartOver={flow.startOver}
+          />
         ) : (
           <Problem
             error={state.error}

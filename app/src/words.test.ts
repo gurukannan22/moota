@@ -3,8 +3,10 @@ import {
   copyingWords,
   formatBytes,
   formatCount,
+  formatProgressCount,
   formatTimeLeft,
   formatWhen,
+  friendlyReason,
   kindName,
   percent,
   placeName,
@@ -34,6 +36,32 @@ describe("formatCount", () => {
     expect(formatCount(0, "photo", "photos")).toBe("0 photos");
     expect(formatCount(1, "photo", "photos")).toBe("1 photo");
     expect(formatCount(2431, "photo", "photos")).toBe("2,431 photos");
+  });
+});
+
+describe("formatProgressCount", () => {
+  it("formats done of total using singular only when total is 1", () => {
+    expect(formatProgressCount(41000, 58387, "file", "files")).toBe(
+      "41,000 of 58,387 files",
+    );
+    expect(formatProgressCount(1, 1, "file", "files")).toBe("1 of 1 file");
+    expect(formatProgressCount(1, 2, "file", "files")).toBe("1 of 2 files");
+  });
+});
+
+describe("friendlyReason", () => {
+  it("rewrites Permission denied, capitalizes other reasons, and handles empty strings", () => {
+    expect(friendlyReason("Permission denied")).toBe(
+      "Android would not let Moota read it",
+    );
+    expect(friendlyReason("it kept changing while it was being copied")).toBe(
+      "It kept changing while it was being copied",
+    );
+    expect(friendlyReason("Permission denied on SD card")).toBe(
+      "Permission denied on SD card",
+    );
+    expect(friendlyReason("Connection lost")).toBe("Connection lost");
+    expect(friendlyReason("")).toBe("");
   });
 });
 

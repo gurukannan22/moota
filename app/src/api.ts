@@ -116,6 +116,7 @@ export interface Api {
   suggestFolder: (serial: string, model: string | null) => Promise<Destination>;
   chooseFolder: () => Promise<string | null>;
   checkFolder: (folder: string) => Promise<Destination>;
+  openBackupFolder: () => Promise<void>;
   stopAndClose: () => Promise<void>;
   onProgress: (handler: (progress: Progress) => void) => Promise<UnlistenFn>;
   onToolProgress: (
@@ -163,6 +164,7 @@ export const api: Api = {
     invoke<Destination>("suggest_folder", { serial, model }),
   chooseFolder: () => invoke<string | null>("choose_folder"),
   checkFolder: (folder) => invoke<Destination>("check_folder", { folder }),
+  openBackupFolder: () => invoke<void>("open_backup_folder"),
   stopAndClose: () => invoke<void>("stop_and_close"),
   onProgress: (handler) =>
     listen<Progress>("progress", (event) => {

@@ -87,6 +87,13 @@
   font-variant-numeric: tabular-nums;
 }
 
+.tileSize {
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .destination {
   padding: var(--space-4);
   background: var(--surface);

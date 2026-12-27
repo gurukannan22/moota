@@ -21,7 +21,7 @@ function handlers() {
 }
 
 describe("Copying", () => {
-  it("shows Getting ready and an indeterminate progressbar before the first event", () => {
+  it("shows Getting ready and an empty progressbar before the first event", () => {
     const { container } = render(
       <Copying
         state={{
@@ -39,15 +39,15 @@ describe("Copying", () => {
     expect(
       screen.getByRole("heading", { level: 1, name: "Getting ready" }),
     ).toBeTruthy();
-    expect(screen.getByRole("progressbar").hasAttribute("aria-valuenow")).toBe(
-      false,
-    );
+    const bar = screen.getByRole("progressbar", { name: "Getting ready" });
+    expect(bar.hasAttribute("aria-valuenow")).toBe(false);
+    expect(bar.childElementCount).toBe(0);
     expect(container.querySelector("img")?.getAttribute("src")).toContain(
       "moota-ready.svg",
     );
   });
 
-  it("shows the kind heading, mascot, progress, time left, and Pause button", () => {
+  it("shows the kind heading, mascot, progress counts, scaleX bar, time left, and Pause button", () => {
     const cb = handlers();
     const { container, rerender } = render(
       <Copying
@@ -56,7 +56,11 @@ describe("Copying", () => {
           phone: { serial: "S1", model: "Pixel 8" },
           folder: "/backup",
           kinds: ["music"],
-          progress: sampleProgress,
+          progress: {
+            ...sampleProgress,
+            doneFiles: 41_000,
+            totalFiles: 58_387,
+          },
           pausing: false,
         }}
         {...cb}
@@ -69,9 +73,12 @@ describe("Copying", () => {
     expect(container.querySelector("img")?.getAttribute("src")).toContain(
       "moota-music.svg",
     );
-    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe(
-      "50",
+    const bar = screen.getByRole("progressbar", { name: "Copying songs" });
+    expect(bar.getAttribute("aria-valuenow")).toBe("50");
+    expect((bar.firstElementChild as HTMLElement | null)?.style.transform).toBe(
+      "scaleX(0.5)",
     );
+    expect(screen.getByText(/41,000 of 58,387 files/)).toBeTruthy();
     expect(screen.getByText("50%")).toBeTruthy();
     expect(screen.getByText("About 2 minutes left")).toBeTruthy();
 
@@ -85,18 +92,23 @@ describe("Copying", () => {
           phone: { serial: "S1", model: "Pixel 8" },
           folder: "/backup",
           kinds: ["music"],
-          progress: sampleProgress,
+          progress: {
+            ...sampleProgress,
+            doneFiles: 1,
+            totalFiles: 1,
+          },
           pausing: true,
         }}
         {...cb}
       />,
     );
+    expect(screen.getByText(/1 of 1 file/)).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "Pausing" }).hasAttribute("disabled"),
     ).toBe(true);
   });
 
-  it("renders paused state with Carry on and Start again", () => {
+  it("renders paused state with Carry on and Go back to the start", () => {
     const cb = handlers();
     const { container } = render(
       <Copying
@@ -117,13 +129,14 @@ describe("Copying", () => {
     expect(container.querySelector("img")?.getAttribute("src")).toContain(
       "moota-paused.svg",
     );
+    expect(screen.getByText("5 of 10 files done")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Carry on" }));
     fireEvent.click(screen.getByRole("button", { name: "Go back to the start" }));
     expect(cb.onResume).toHaveBeenCalledTimes(1);
     expect(cb.onStartOver).toHaveBeenCalledTimes(1);
   });
 
-  it("renders unplugged state and updates advice for unauthorized and offline", () => {
+  it("renders unplugged state and updates wording for unauthorized and offline", () => {
     const cb = handlers();
     const { container, rerender } = render(
       <Copying
@@ -163,7 +176,14 @@ describe("Copying", () => {
         {...cb}
       />,
     );
-    expect(screen.getByText("Unlock the phone and tap Allow")).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Tap Allow on your phone" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Unlock the phone and tap Allow, so this computer can read it.",
+      ),
+    ).toBeTruthy();
 
     rerender(
       <Copying
@@ -179,8 +199,11 @@ describe("Copying", () => {
       />,
     );
     expect(
+      screen.getByRole("heading", { level: 1, name: "The cable came out" }),
+    ).toBeTruthy();
+    expect(
       screen.getByText("Unplug the cable and plug it in again"),
     ).toBeTruthy();
-    expect(container.textContent).not.toMatch(/erase|safe to erase|\badb\b|\bserial\b|\bsha\b|\bsync\b|\bscan\b|\bapi\b/i);
+    expect(container.textContent).not.toMatch(/connector|erase|safe to erase|\badb\b|\bserial\b|\bsha\b|\bsync\b|\bscan\b|\bapi\b/i);
   });
 });

@@ -111,6 +111,8 @@ describe("api commands and events", () => {
           return "/chosen";
         case "check_folder":
           return destination;
+        case "open_backup_folder":
+          return undefined;
         case "stop_and_close":
           return undefined;
         default:
@@ -128,6 +130,7 @@ describe("api commands and events", () => {
     expect(await api.suggestFolder("S1", "Pixel 8")).toEqual(destination);
     expect(await api.chooseFolder()).toBe("/chosen");
     expect(await api.checkFolder("/chosen")).toEqual(destination);
+    await api.openBackupFolder();
     await api.stopAndClose();
 
     expect(calls).toEqual([
@@ -146,6 +149,7 @@ describe("api commands and events", () => {
       { cmd: "suggest_folder", args: { serial: "S1", model: "Pixel 8" } },
       { cmd: "choose_folder", args: {} },
       { cmd: "check_folder", args: { folder: "/chosen" } },
+      { cmd: "open_backup_folder", args: {} },
       { cmd: "stop_and_close", args: {} },
     ]);
   });

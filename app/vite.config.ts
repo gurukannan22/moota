@@ -11,6 +11,9 @@ export default defineConfig(() => ({
   test: {
     environment: "jsdom",
     globals: true,
+    // The whole-app test takes about 0.1 s alone but over 1 s when every test
+    // file starts at once, and once passed the default 5 s on a busy computer.
+    testTimeout: 15_000,
   },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
