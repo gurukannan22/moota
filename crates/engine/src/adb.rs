@@ -8,9 +8,13 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MAX_CHUNK: usize = 64 * 1024;
+/// How long a stoppable read waits before checking the stop flag again.
+const STOP_SLICE: Duration = Duration::from_millis(200);
 /// How long a sync connection may stay silent before it is treated as lost.
 const DEFAULT_QUIET_LIMIT: Duration = Duration::from_secs(60);
 /// How long a listing or other shell command may stay silent before it is treated as lost.
@@ -30,6 +34,8 @@ pub enum Error {
     Refused(String),
     /// Writing on this computer failed.
     Local(io::Error),
+    /// The caller asked to stop.
+    Stopped,
 }
 
 impl fmt::Display for Error {
@@ -38,6 +44,7 @@ impl fmt::Display for Error {
             Error::Lost(e) => write!(f, "lost the connection to the phone ({e})"),
             Error::Refused(m) => write!(f, "{m}"),
             Error::Local(e) => write!(f, "could not write on this computer ({e})"),
+            Error::Stopped => write!(f, "stopped"),
         }
     }
 }
@@ -76,6 +83,7 @@ pub struct Server {
     quiet_limit: Duration,
     command_quiet_limit: Duration,
     checksum_speed: u64,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 pub struct ShellOutput {
@@ -91,6 +99,27 @@ impl Server {
             quiet_limit: DEFAULT_QUIET_LIMIT,
             command_quiet_limit: DEFAULT_COMMAND_QUIET_LIMIT,
             checksum_speed: DEFAULT_CHECKSUM_SPEED,
+            stop: None,
+        }
+    }
+
+    /// Sets a shared flag that stops scans and copies promptly when turned on.
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub fn check_stopped(&self) -> Result<()> {
+        if self.is_stopped() {
+            Err(Error::Stopped)
+        } else {
+            Ok(())
         }
     }
 
@@ -122,12 +151,12 @@ impl Server {
             .saturating_add(Duration::from_secs(largest / self.checksum_speed))
     }
 
-    fn connect(&self) -> Result<TcpStream> {
+    fn connect(&self) -> Result<StopStream> {
+        self.check_stopped()?;
         let stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))?;
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(self.quiet_limit))?;
         stream.set_write_timeout(Some(self.quiet_limit))?;
-        Ok(stream)
+        StopStream::new(stream, self.stop.clone(), self.quiet_limit)
     }
 
     pub fn is_running(&self) -> bool {
@@ -138,10 +167,11 @@ impl Server {
         let mut stream = self.connect()?;
         request(&mut stream, b"host:devices-l")?;
         let list = read_hex_block(&mut stream)?;
+        stream.check_stopped()?;
         Ok(parse_devices(&String::from_utf8_lossy(&list)))
     }
 
-    fn open(&self, serial: &str, service: &[u8]) -> Result<TcpStream> {
+    fn open(&self, serial: &str, service: &[u8]) -> Result<StopStream> {
         let mut stream = self.connect()?;
         request(&mut stream, format!("host:transport:{serial}").as_bytes())
             .map_err(lost_if_refused)?;
@@ -157,6 +187,7 @@ impl Server {
         command: &[u8],
         quiet_limit: Duration,
     ) -> Result<ShellOutput> {
+        self.check_stopped()?;
         let mut service = b"shell,v2,raw:".to_vec();
         service.extend_from_slice(command);
         // Check before open(), which maps refusals to Lost.
@@ -166,7 +197,7 @@ impl Server {
             ));
         }
         let mut stream = self.open(serial, &service)?;
-        stream.set_read_timeout(Some(quiet_limit))?;
+        stream.set_quiet_limit(quiet_limit)?;
         let mut out = ShellOutput {
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -176,26 +207,17 @@ impl Server {
             let mut head = [0u8; 5];
             stream.read_exact(&mut head)?;
             let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
-            let mut packet = (&mut stream).take(u64::from(len));
             match head[0] {
-                1 => {
-                    packet.read_to_end(&mut out.stdout)?;
-                }
-                2 => {
-                    packet.read_to_end(&mut out.stderr)?;
-                }
+                1 => stream.read_to_end(u64::from(len), &mut out.stdout)?,
+                2 => stream.read_to_end(u64::from(len), &mut out.stderr)?,
                 3 => {
                     let mut status = [0u8; 1];
-                    packet.read_exact(&mut status)?;
+                    stream.read_exact(&mut status)?;
+                    stream.check_stopped()?;
                     out.status = status[0];
                     return Ok(out);
                 }
-                _ => {
-                    io::copy(&mut packet, &mut io::sink())?;
-                }
-            }
-            if packet.limit() != 0 {
-                return Err(protocol_error("the phone stopped in the middle of a reply"));
+                _ => stream.discard(u64::from(len))?,
             }
         }
     }
@@ -207,9 +229,157 @@ impl Server {
     }
 }
 
+/// Wraps a TCP stream so reads wait in short slices and return `Error::Stopped` promptly.
+struct StopStream {
+    stream: TcpStream,
+    stop: Option<Arc<AtomicBool>>,
+    quiet_limit: Duration,
+    current_timeout: Duration,
+}
+
+impl StopStream {
+    fn new(
+        stream: TcpStream,
+        stop: Option<Arc<AtomicBool>>,
+        quiet_limit: Duration,
+    ) -> Result<Self> {
+        let current_timeout = match &stop {
+            Some(_) => quiet_limit.min(STOP_SLICE).max(Duration::from_millis(1)),
+            None => quiet_limit,
+        };
+        stream.set_read_timeout(Some(current_timeout))?;
+        Ok(StopStream {
+            stream,
+            stop,
+            quiet_limit,
+            current_timeout,
+        })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn check_stopped(&self) -> Result<()> {
+        if self.is_stopped() {
+            Err(Error::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_quiet_limit(&mut self, limit: Duration) -> Result<()> {
+        self.quiet_limit = limit;
+        let next = match &self.stop {
+            Some(_) => limit.min(STOP_SLICE).max(Duration::from_millis(1)),
+            None => limit,
+        };
+        if next != self.current_timeout {
+            self.stream.set_read_timeout(Some(next))?;
+            self.current_timeout = next;
+        }
+        Ok(())
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        self.check_stopped()?;
+        self.stream.write_all(data)?;
+        Ok(())
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = self.read_some(&mut buf[done..])?;
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn read_to_end(&mut self, max: u64, out: &mut Vec<u8>) -> Result<()> {
+        let mut left = max;
+        let mut chunk = [0u8; 8192];
+        while left > 0 {
+            let want = usize::try_from(left)
+                .unwrap_or(chunk.len())
+                .min(chunk.len());
+            let n = self.read_some(&mut chunk[..want])?;
+            if n == 0 {
+                return Err(protocol_error("the phone stopped in the middle of a reply"));
+            }
+            out.extend_from_slice(&chunk[..n]);
+            left -= n as u64;
+        }
+        Ok(())
+    }
+
+    fn discard(&mut self, max: u64) -> Result<()> {
+        let mut left = max;
+        let mut chunk = [0u8; 8192];
+        while left > 0 {
+            let want = usize::try_from(left)
+                .unwrap_or(chunk.len())
+                .min(chunk.len());
+            let n = self.read_some(&mut chunk[..want])?;
+            if n == 0 {
+                return Err(protocol_error("the phone stopped in the middle of a reply"));
+            }
+            left -= n as u64;
+        }
+        Ok(())
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.check_stopped()?;
+        if self.stop.is_none() {
+            loop {
+                match self.stream.read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        let started = Instant::now();
+        loop {
+            self.check_stopped()?;
+            let elapsed = started.elapsed();
+            if elapsed >= self.quiet_limit {
+                return Err(Error::from(io::Error::from(io::ErrorKind::TimedOut)));
+            }
+            let remaining = self.quiet_limit - elapsed;
+            // Keep timeout at least 1 ms because 0 disables SO_RCVTIMEO on Unix.
+            let slice = remaining.min(STOP_SLICE).max(Duration::from_millis(1));
+            if slice != self.current_timeout {
+                self.stream.set_read_timeout(Some(slice))?;
+                self.current_timeout = slice;
+            }
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
 /// A connection that copies files, one after another.
 pub struct Sync {
-    stream: TcpStream,
+    stream: StopStream,
 }
 
 impl Sync {
@@ -220,6 +390,7 @@ impl Sync {
         path: &[u8],
         mut sink: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> Result<()> {
+        self.stream.check_stopped()?;
         if path.len() > MAX_PATH {
             return Err(Error::Refused(format!(
                 "its path is too long for adb to send ({} bytes, the limit is {MAX_PATH})",
@@ -242,10 +413,12 @@ impl Sync {
                 }
                 b"DATA" => {
                     self.stream.read_exact(&mut buffer[..len])?;
+                    self.stream.check_stopped()?;
                     sink(&buffer[..len]).map_err(Error::Local)?;
                 }
                 b"FAIL" => {
                     self.stream.read_exact(&mut buffer[..len])?;
+                    self.stream.check_stopped()?;
                     return Err(Error::Refused(
                         String::from_utf8_lossy(&buffer[..len]).into_owned(),
                     ));
@@ -263,7 +436,8 @@ fn lost_if_refused(error: Error) -> Error {
     }
 }
 
-fn request(stream: &mut TcpStream, service: &[u8]) -> Result<()> {
+fn request(stream: &mut StopStream, service: &[u8]) -> Result<()> {
+    stream.check_stopped()?;
     if service.len() > 0xffff {
         return Err(Error::Refused(
             "the request to the phone was too long".into(),
@@ -278,6 +452,7 @@ fn request(stream: &mut TcpStream, service: &[u8]) -> Result<()> {
         b"OKAY" => Ok(()),
         b"FAIL" => {
             let reason = read_hex_block(stream)?;
+            stream.check_stopped()?;
             Err(Error::Refused(
                 String::from_utf8_lossy(&reason).into_owned(),
             ))
@@ -288,7 +463,7 @@ fn request(stream: &mut TcpStream, service: &[u8]) -> Result<()> {
     }
 }
 
-fn read_hex_block(stream: &mut TcpStream) -> Result<Vec<u8>> {
+fn read_hex_block(stream: &mut StopStream) -> Result<Vec<u8>> {
     let mut size = [0u8; 4];
     stream.read_exact(&mut size)?;
     let len = std::str::from_utf8(&size)
@@ -433,5 +608,47 @@ mod tests {
             Ok(_) => panic!("expected Refused"),
             Err(other) => panic!("expected Refused, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stop_flag_is_shared_by_clones_and_short_circuits_before_connecting() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = Server::new("127.0.0.1:1".parse().unwrap()).with_stop(Arc::clone(&stop));
+        let clone = server.clone();
+        assert!(!clone.is_stopped());
+        stop.store(true, Ordering::Release);
+        assert!(server.is_stopped());
+        assert!(clone.is_stopped());
+        assert!(matches!(server.devices(), Err(Error::Stopped)));
+        assert!(matches!(
+            clone.shell("FAKE", b"echo hi", Duration::from_secs(1)),
+            Err(Error::Stopped)
+        ));
+        assert!(matches!(clone.sync("FAKE"), Err(Error::Stopped)));
+        assert_eq!(Error::Stopped.to_string(), "stopped");
+    }
+
+    #[test]
+    fn stop_stream_keeps_partial_bytes_across_slice_timeouts_and_resets_wait() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.write_all(b"a").unwrap();
+            sock.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            sock.write_all(b"b").unwrap();
+            sock.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            sock.write_all(b"cd").unwrap();
+            sock.flush().unwrap();
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reader = StopStream::new(client, Some(stop), Duration::from_millis(400)).unwrap();
+        let mut buf = [0u8; 4];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"abcd");
+        writer.join().unwrap();
     }
 }

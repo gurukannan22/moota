@@ -20,6 +20,8 @@ const CATALOG: &str = "catalog.jsonl";
 const INFO_FILE: &str = "moota.json";
 const REPORT_FILE: &str = "last-report.json";
 const FORMAT_VERSION: u32 = 1;
+const DAMAGED_INFO: &str =
+    "moota.json in this folder is damaged. Leave it as it is and choose another folder";
 const ETA_MIN_ELAPSED: Duration = Duration::from_secs(3);
 const ETA_MIN_BYTES: u64 = 1024 * 1024;
 
@@ -102,6 +104,8 @@ pub struct BackupRecord {
     pub started: u64,
     pub ended: Option<u64>,
     pub finished: bool,
+    #[serde(default)]
+    pub problems: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,8 +241,7 @@ pub fn read_info(folder: &Path) -> Result<Option<BackupInfo>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).context("could not read moota.json"),
     };
-    let value: serde_json::Value = serde_json::from_slice(&raw)
-        .context("could not read moota.json: it is damaged or incomplete")?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).context(DAMAGED_INFO)?;
     if let Some(version) = value
         .get("formatVersion")
         .and_then(|v| v.as_u64())
@@ -249,10 +252,9 @@ pub fn read_info(folder: &Path) -> Result<Option<BackupInfo>> {
              Update Moota to open it"
         );
     }
-    let info: BackupInfo = serde_json::from_value(value)
-        .context("could not read moota.json: it is damaged or incomplete")?;
+    let info: BackupInfo = serde_json::from_value(value).context(DAMAGED_INFO)?;
     if info.format_version == 0 {
-        bail!("could not read moota.json: unknown format version 0");
+        bail!("{DAMAGED_INFO}");
     }
     Ok(Some(info))
 }
@@ -263,6 +265,7 @@ pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
         ..Scan::default()
     };
     for (index, root) in scan.roots.iter().enumerate() {
+        server.check_stopped()?;
         let is_sd = index > 0;
         let mut command = b"find ".to_vec();
         command.extend(quote(&root.path));
@@ -417,6 +420,7 @@ pub fn run(
     folder: &Path,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report> {
+    server.check_stopped()?;
     let chosen: Vec<Kind> = Kind::ALL
         .into_iter()
         .filter(|k| kinds.contains(k))
@@ -449,10 +453,12 @@ pub fn run(
         },
     };
     let started = now_secs()?;
+    remove_leftover_json_temps(&folder)?;
     info.backups.push(BackupRecord {
         started,
         ended: None,
         finished: false,
+        problems: 0,
     });
     let record_index = info.backups.len() - 1;
     write_json_atomic(&folder.join(INFO_FILE), &info).context("could not save moota.json")?;
@@ -490,6 +496,11 @@ pub fn run(
     if let Some(entry) = info.backups.get_mut(record_index) {
         entry.ended = Some(now_secs().unwrap_or(started));
         entry.finished = result.is_ok();
+        entry.problems = report
+            .failed
+            .len()
+            .saturating_add(report.refused.len())
+            .saturating_add(report.skipped.len());
     }
     let save_info =
         write_json_atomic(&folder.join(INFO_FILE), &info).context("could not save moota.json");
@@ -601,6 +612,7 @@ struct Job<'a> {
 
 impl Drop for Job<'_> {
     fn drop(&mut self) {
+        let _ = self.catalog.sync_data();
         self.clean_unfinished();
     }
 }
@@ -702,6 +714,7 @@ impl<'a> Job<'a> {
 
         let mut rest = todo.as_slice();
         while !rest.is_empty() {
+            self.server.check_stopped()?;
             let (slice, later) = rest.split_at(batch_len(rest));
             rest = later;
             tracker.kind = slice[0].kind;
@@ -711,6 +724,7 @@ impl<'a> Job<'a> {
                 .collect();
             let again = self.copy_batch(batch, report, &mut tracker, progress, true)?;
             if !again.is_empty() {
+                self.server.check_stopped()?;
                 // A file can change while it is being read. One more try settles most of these.
                 let leftover = self.copy_batch(again, report, &mut tracker, progress, false)?;
                 debug_assert!(leftover.is_empty());
@@ -747,6 +761,7 @@ impl<'a> Job<'a> {
     ) -> Result<Vec<Todo<'f>>> {
         let mut pending = Vec::new();
         for mut todo in batch {
+            self.server.check_stopped()?;
             let file = todo.file;
             if file.path.len() > MAX_PATH {
                 report.failed.push(Problem {
@@ -896,6 +911,7 @@ impl<'a> Job<'a> {
         let mut sums = Vec::with_capacity(files.len());
         let mut rest = files;
         while !rest.is_empty() {
+            self.server.check_stopped()?;
             let mut command = b"for f in".to_vec();
             let mut count = 0;
             let mut largest = 0u64;
@@ -934,6 +950,7 @@ impl<'a> Job<'a> {
 
     /// Moves a checked copy into place. An older copy of the same file is kept, never overwritten.
     fn keep(&mut self, item: &Pending) -> Result<()> {
+        self.server.check_stopped()?;
         let key = catalog_key(&item.file.path);
         let local = match self.known.get(&key) {
             Some(entry) => entry.local.clone(),
@@ -1027,11 +1044,54 @@ fn catalog_key(path: &[u8]) -> String {
     }
 }
 
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_our_part_name(name: &OsStr) -> bool {
     name.to_str()
         .and_then(|s| s.strip_prefix("moota-"))
         .and_then(|s| s.strip_suffix(".part"))
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(is_ascii_digits)
+}
+
+fn is_our_json_temp_name(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let Some(rest) = text
+        .strip_prefix(".moota.json.")
+        .or_else(|| text.strip_prefix(".last-report.json."))
+    else {
+        return false;
+    };
+    let Some(middle) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((pid, n)) = middle.split_once('.') else {
+        return false;
+    };
+    is_ascii_digits(pid) && is_ascii_digits(n)
+}
+
+fn remove_leftover_json_temps(folder: &Path) -> Result<()> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", folder.display())),
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("could not read {}", folder.display()))?;
+        if !is_our_json_temp_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            fs::remove_file(&path)
+                .with_context(|| format!("could not remove leftover {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_leftover_parts(dir: &Path) -> Result<()> {
@@ -1544,6 +1604,7 @@ mod tests {
                 started: 100,
                 ended: Some(200),
                 finished: true,
+                problems: 0,
             }],
         };
         write_json_atomic(&path, &second).unwrap();
@@ -1554,5 +1615,37 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![OsStr::new("moota.json").to_os_string()]);
+    }
+
+    #[test]
+    fn recognizes_only_our_json_temp_names() {
+        assert!(is_our_json_temp_name(OsStr::new(".moota.json.123.0.tmp")));
+        assert!(is_our_json_temp_name(OsStr::new(
+            ".last-report.json.9999.42.tmp"
+        )));
+        assert!(!is_our_json_temp_name(OsStr::new(
+            ".moota.json.123.0.tmp.bak"
+        )));
+        assert!(!is_our_json_temp_name(OsStr::new(
+            ".moota.json.123.0.1.tmp"
+        )));
+        assert!(!is_our_json_temp_name(OsStr::new(".moota.json.123.tmp")));
+        assert!(!is_our_json_temp_name(OsStr::new(".moota.json..0.tmp")));
+        assert!(!is_our_json_temp_name(OsStr::new(".moota.json.123..tmp")));
+        assert!(!is_our_json_temp_name(OsStr::new(".moota.json.abc.0.tmp")));
+        assert!(!is_our_json_temp_name(OsStr::new(".moota.json.123.x.tmp")));
+        assert!(!is_our_json_temp_name(OsStr::new("moota.json.123.0.tmp")));
+        assert!(!is_our_json_temp_name(OsStr::new(
+            ".catalog.jsonl.123.0.tmp"
+        )));
+    }
+
+    #[test]
+    fn backup_record_defaults_problems_for_older_moota_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = r#"{"formatVersion":1,"phone":{"serial":"ABC","model":null},"backups":[{"started":1,"ended":2,"finished":true}]}"#;
+        fs::write(dir.path().join("moota.json"), old).unwrap();
+        let info = read_info(dir.path()).unwrap().unwrap();
+        assert_eq!(info.backups[0].problems, 0);
     }
 }

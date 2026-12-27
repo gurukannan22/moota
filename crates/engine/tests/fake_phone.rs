@@ -2349,13 +2349,16 @@ fn zb_newer_or_damaged_moota_json_is_refused_and_left_untouched() {
     phone.put(b"/storage/emulated/0/a.txt", b"alpha", 1_700_000_001);
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
 
-    let cases: &[(&[u8], &str)] = &[
+    let cases: &[(&[u8], &[&str])] = &[
         (
             br#"{"formatVersion":2,"phone":{"serial":"FAKE1234","model":null},"backups":[],"extra":true}"#,
-            "newer version",
+            &["newer version"],
         ),
-        (b"{not valid json", "damaged"),
-        (br#"{"formatVersion":1,"phone":"bad"}"#, "damaged"),
+        (b"{not valid json", &["damaged", "choose another folder"]),
+        (
+            br#"{"formatVersion":1,"phone":"bad"}"#,
+            &["damaged", "choose another folder"],
+        ),
     ];
 
     for (raw, expected) in cases {
@@ -2371,7 +2374,9 @@ fn zb_newer_or_damaged_moota_json_is_refused_and_left_untouched() {
         )
         .unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
+        for needle in *expected {
+            assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        }
         assert_eq!(
             collect_files(dest.path()),
             vec![("moota.json".to_string(), raw.to_vec())]
@@ -2450,4 +2455,430 @@ fn zc_interrupted_run_records_unfinished_entry_and_next_run_adds_second() {
         .expect("moota.json recreated");
     assert_eq!(info3.backups.len(), 1);
     assert!(info3.backups[0].finished);
+    assert_eq!(info3.backups[0].problems, 0);
+}
+
+#[test]
+fn zd_stop_during_listing_returns_stopped_quickly() {
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/a.txt", b"alpha", 1_700_000_001);
+    phone.set_silent_find(INTERNAL_ROOT, true);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = phone
+        .server()
+        .with_command_quiet_limit(Duration::from_secs(30))
+        .with_stop(Arc::clone(&stop));
+    let stop_bg = Arc::clone(&stop);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        let _ = tx.send(Instant::now());
+        stop_bg.store(true, Ordering::SeqCst);
+    });
+
+    let err = backup::scan(&server, phone.serial()).unwrap_err();
+    let stopped_at = rx.recv().expect("stop time");
+    let took = stopped_at.elapsed();
+    stopper.join().unwrap();
+    assert!(
+        matches!(err.downcast_ref::<adb::Error>(), Some(adb::Error::Stopped)),
+        "got {err:#}"
+    );
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+
+    phone.set_silent_find(INTERNAL_ROOT, false);
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/a.txt")).unwrap(),
+        b"alpha"
+    );
+}
+
+#[test]
+fn ze_stop_during_stalled_transfer_returns_stopped_and_rerun_finishes() {
+    let phone = FakePhone::start();
+    let photo = b"photo-one";
+    let big = pattern_bytes(200_000);
+    phone.put(b"/storage/emulated/0/a.jpg", photo, 1_700_000_001);
+    phone.put(b"/storage/emulated/0/b.bin", &big, 1_700_000_002);
+    phone.set_stall_halfway(Some(b"/storage/emulated/0/b.bin"));
+
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = phone
+        .server()
+        .with_quiet_limit(Duration::from_secs(30))
+        .with_stop(Arc::clone(&stop));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut stopper = None;
+    let err = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |p| {
+            // Trigger after the stalled file's first half has arrived (second chunk of 200 KB).
+            if stopper.is_none()
+                && p.kind == Kind::Other
+                && p.done_bytes > (photo.len() + MAX_CHUNK) as u64
+            {
+                let stop_bg = Arc::clone(&stop);
+                let tx = tx.clone();
+                stopper = Some(thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(50));
+                    let _ = tx.send(Instant::now());
+                    stop_bg.store(true, Ordering::SeqCst);
+                }));
+            }
+        },
+    )
+    .unwrap_err();
+    let stopped_at = rx.recv().expect("stop time");
+    let took = stopped_at.elapsed();
+    if let Some(handle) = stopper {
+        handle.join().unwrap();
+    }
+    assert!(
+        matches!(err.downcast_ref::<adb::Error>(), Some(adb::Error::Stopped)),
+        "got {err:#}"
+    );
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+    assert_no_part_files(dest.path());
+    assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/a.jpg")).unwrap(),
+        photo
+    );
+    assert!(!dest.path().join("Files/Internal storage/b.bin").exists());
+    let info1 = backup::read_info(dest.path()).unwrap().expect("moota.json");
+    assert_eq!(info1.backups.len(), 1);
+    assert!(!info1.backups[0].finished);
+    assert!(info1.backups[0].ended.is_some());
+
+    phone.set_stall_halfway(None);
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(report.already_had, 1);
+    assert_eq!(report.copied, 1);
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/a.jpg")).unwrap(),
+        photo
+    );
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/b.bin")).unwrap(),
+        big
+    );
+}
+
+#[test]
+fn zf_stop_during_slow_checksum_returns_stopped_and_rerun_finishes() {
+    let phone = FakePhone::start();
+    let photo = b"photo-one";
+    let other = b"other-two";
+    phone.put(b"/storage/emulated/0/a.jpg", photo, 1_700_000_001);
+    phone.put(b"/storage/emulated/0/b.bin", other, 1_700_000_002);
+
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = phone
+        .server()
+        .with_command_quiet_limit(Duration::from_secs(30))
+        .with_stop(Arc::clone(&stop));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut stopper = None;
+    let total = (photo.len() + other.len()) as u64;
+    let err = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |p| {
+            // Enable the slow checksum only after a.jpg has finished and b.bin's bytes arrived.
+            if stopper.is_none() && p.kind == Kind::Other && p.done_bytes == total {
+                phone.set_checksum_delay(Some(Duration::from_secs(5)));
+                let stop_bg = Arc::clone(&stop);
+                let tx = tx.clone();
+                stopper = Some(thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(50));
+                    let _ = tx.send(Instant::now());
+                    stop_bg.store(true, Ordering::SeqCst);
+                }));
+            }
+        },
+    )
+    .unwrap_err();
+    let stopped_at = rx.recv().expect("stop time");
+    let took = stopped_at.elapsed();
+    phone.set_checksum_delay(None);
+    if let Some(handle) = stopper {
+        handle.join().unwrap();
+    }
+    assert!(
+        matches!(err.downcast_ref::<adb::Error>(), Some(adb::Error::Stopped)),
+        "got {err:#}"
+    );
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+    assert_no_part_files(dest.path());
+    assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/a.jpg")).unwrap(),
+        photo
+    );
+    assert!(!dest.path().join("Files/Internal storage/b.bin").exists());
+    let info1 = backup::read_info(dest.path()).unwrap().expect("moota.json");
+    assert_eq!(info1.backups.len(), 1);
+    assert!(!info1.backups[0].finished);
+    assert!(info1.backups[0].ended.is_some());
+
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(report.already_had, 1);
+    assert_eq!(report.copied, 1);
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/b.bin")).unwrap(),
+        other
+    );
+}
+
+#[test]
+fn zg_stop_before_start_and_between_files() {
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/a.jpg", b"photo-one", 1_700_000_001);
+    phone.put(b"/storage/emulated/0/b.bin", b"other-two", 1_700_000_002);
+
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let stop_before = Arc::new(AtomicBool::new(true));
+    let server_before = phone.server().with_stop(stop_before);
+    let dest_before = TempDir::new().unwrap();
+    let err = backup::run(
+        &server_before,
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest_before.path(),
+        &mut |_| {},
+    )
+    .unwrap_err()
+    .context("outer context");
+    assert!(
+        matches!(err.downcast_ref::<adb::Error>(), Some(adb::Error::Stopped)),
+        "got {err:#}"
+    );
+    assert!(phone.recv_log().is_empty());
+    assert!(collect_files(dest_before.path()).is_empty());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = phone.server().with_stop(Arc::clone(&stop));
+    let dest = TempDir::new().unwrap();
+    let err = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |p| {
+            if p.done_files == 1 {
+                stop.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .unwrap_err()
+    .context("outer context");
+    assert!(
+        matches!(err.downcast_ref::<adb::Error>(), Some(adb::Error::Stopped)),
+        "got {err:#}"
+    );
+    assert_no_part_files(dest.path());
+    assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/a.jpg")).unwrap(),
+        b"photo-one"
+    );
+    assert!(!dest.path().join("Files/Internal storage/b.bin").exists());
+    assert!(!phone
+        .recv_log()
+        .contains(&b"/storage/emulated/0/b.bin".to_vec()));
+    let info1 = backup::read_info(dest.path()).unwrap().expect("moota.json");
+    assert_eq!(info1.backups.len(), 1);
+    assert!(!info1.backups[0].finished);
+    assert!(info1.backups[0].ended.is_some());
+
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(report.already_had, 1);
+    assert_eq!(report.copied, 1);
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/b.bin")).unwrap(),
+        b"other-two"
+    );
+}
+
+#[test]
+fn zh_grown_early_file_never_exceeds_started_files_scanned_size() {
+    let phone = FakePhone::start();
+    let small_early = vec![b'e'; 100];
+    let grown_early = vec![b'E'; 10_000];
+    let later_big = vec![b'l'; 50_000];
+    phone.put(
+        b"/storage/emulated/0/early.jpg",
+        &small_early,
+        1_700_000_001,
+    );
+    phone.put(b"/storage/emulated/0/later.bin", &later_big, 1_700_000_002);
+
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let expected_total = (small_early.len() + later_big.len()) as u64;
+    phone.put(
+        b"/storage/emulated/0/early.jpg",
+        &grown_early,
+        1_700_000_001,
+    );
+
+    let dest = TempDir::new().unwrap();
+    let mut events = Vec::new();
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |p| events.push(p.clone()),
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(report.copied, 2);
+    assert_eq!(
+        report.copied_bytes,
+        (grown_early.len() + later_big.len()) as u64
+    );
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/early.jpg")).unwrap(),
+        grown_early
+    );
+
+    // Photos are copied before Other, so later.bin has not started during any Photos event.
+    let mut saw_photo = false;
+    for e in &events {
+        if e.kind == Kind::Photos {
+            saw_photo = true;
+            assert!(
+                e.done_bytes <= small_early.len() as u64,
+                "grown early file pushed done_bytes to {}",
+                e.done_bytes
+            );
+        }
+        assert!(e.done_bytes <= expected_total);
+    }
+    assert!(saw_photo);
+    for pair in events.windows(2) {
+        assert!(pair[1].done_bytes >= pair[0].done_bytes);
+        assert!(pair[1].done_files >= pair[0].done_files);
+    }
+    let last = events.last().expect("at least one event");
+    assert_eq!(last.done_files, 2);
+    assert_eq!(last.done_bytes, expected_total);
+    assert_eq!(last.seconds_left, None);
+
+    let info = backup::read_info(dest.path()).unwrap().expect("moota.json");
+    assert!(info.backups[0].finished);
+    assert_eq!(info.backups[0].problems, 0);
+}
+
+#[test]
+fn zi_backup_record_counts_problems_and_cleans_only_our_json_temps() {
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/ok.txt", b"ok", 1_700_000_001);
+    phone.put(b"/storage/emulated/0/secret.txt", b"hidden", 1_700_000_002);
+    phone.refuse_recv(b"/storage/emulated/0/secret.txt", "Permission denied");
+
+    let dest = TempDir::new().unwrap();
+    fs::write(dest.path().join(".moota.json.123.0.tmp"), b"stale").unwrap();
+    fs::write(dest.path().join(".last-report.json.9999.42.tmp"), b"stale").unwrap();
+
+    let near_matches = [
+        ".moota.json.123.0.tmp.bak",
+        ".moota.json.123.0.1.tmp",
+        ".moota.json.123.tmp",
+        ".moota.json..0.tmp",
+        ".moota.json.abc.0.tmp",
+        "moota.json.123.0.tmp",
+        ".catalog.jsonl.123.0.tmp",
+    ];
+    for name in near_matches {
+        fs::write(dest.path().join(name), b"keep").unwrap();
+    }
+    let dir_match = dest.path().join(".moota.json.55.0.tmp");
+    fs::create_dir_all(&dir_match).unwrap();
+    fs::write(dir_match.join("inside.txt"), b"keep dir").unwrap();
+
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        &test_phone(),
+        &scan,
+        &Kind::ALL,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(report.failed.len(), 1);
+
+    let info = backup::read_info(dest.path()).unwrap().expect("moota.json");
+    assert_eq!(info.backups.len(), 1);
+    assert!(info.backups[0].finished);
+    assert_eq!(info.backups[0].problems, 1);
+
+    assert!(!dest.path().join(".moota.json.123.0.tmp").exists());
+    assert!(!dest.path().join(".last-report.json.9999.42.tmp").exists());
+    for name in near_matches {
+        assert_eq!(
+            fs::read(dest.path().join(name)).unwrap(),
+            b"keep",
+            "near match {name} should survive"
+        );
+    }
+    assert_eq!(fs::read(dir_match.join("inside.txt")).unwrap(), b"keep dir");
 }
