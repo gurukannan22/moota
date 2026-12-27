@@ -15,6 +15,22 @@ A private desktop app that copies everything from an Android phone to a laptop o
 cd app && npm ci && npm run tauri dev
 ```
 
+## Checks
+
+Run the screen checks:
+
+```sh
+cd app && npm run lint && npm test
+```
+
+Run the Rust checks from the repository root, after `npm run build` in `app/`:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
 ## Make a release
 
 1. Update the version in `app/package.json` without creating a tag:
