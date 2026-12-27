@@ -21,11 +21,15 @@ export type DownloadState =
   | "starting"
   | null;
 
+export type ConnectError = AppError & {
+  during: "status" | "download" | "scan";
+};
+
 export type FlowState =
   | {
       step: "connect";
       status: PhoneStatus | null;
-      error: AppError | null;
+      error: ConnectError | null;
       download: DownloadState;
     }
   | {
@@ -131,7 +135,7 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
         return state;
       }
       // Never touch download state on a transient poll error.
-      return { ...state, error: action.error };
+      return { ...state, error: { ...action.error, during: "status" } };
     case "connectErrorCleared":
       if (state.step !== "connect") {
         return state;
@@ -151,7 +155,14 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
       if (state.step !== "connect") {
         return state;
       }
-      return { ...state, download: null, error: action.error };
+      return {
+        ...state,
+        download: null,
+        error:
+          action.error === null
+            ? null
+            : { ...action.error, during: "download" },
+      };
     case "scanStarted":
       if (state.step !== "connect") {
         return state;
@@ -178,7 +189,8 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
       return {
         step: "connect",
         status: action.error === null ? { state: "noPhone" } : null,
-        error: action.error,
+        error:
+          action.error === null ? null : { ...action.error, during: "scan" },
         download: null,
       };
     case "toggleKind": {

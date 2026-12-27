@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { ErrorCode } from "./api";
+import { MASCOT_URLS } from "./parts/Mascot";
 import {
+  TALK,
   copyingWords,
+  errorWords,
   formatBytes,
   formatCount,
   formatProgressCount,
@@ -10,6 +14,9 @@ import {
   kindName,
   percent,
   placeName,
+  talkLines,
+  type ErrorPlace,
+  type Stage,
 } from "./words";
 
 describe("formatBytes", () => {
@@ -166,5 +173,90 @@ describe("placeName", () => {
     expect(placeName("SD card (/storage/1234-5678): I/O error")).toBe(
       "SD card (/storage/1234-5678): I/O error",
     );
+  });
+});
+
+describe("TALK and talkLines", () => {
+  it("gives every stage a pose and at least one non-empty line, and finished lines hold no braces", () => {
+    const stages = Object.keys(TALK) as Stage[];
+    expect(stages.length).toBe(29);
+    for (const stage of stages) {
+      const entry = TALK[stage];
+      if (stage === "pausing") {
+        expect(entry.pose).toBe("keep");
+      } else {
+        expect(entry.pose === "keep").toBe(false);
+        expect(entry.pose in MASCOT_URLS).toBe(true);
+      }
+      expect(entry.lines.length).toBeGreaterThanOrEqual(1);
+      for (const line of entry.lines) {
+        expect(line.trim().length).toBeGreaterThan(0);
+      }
+      const finished = talkLines(stage, { model: "Pixel 8", files: 12_480 });
+      for (const line of finished) {
+        expect(line).not.toMatch(/[{}]/);
+      }
+    }
+  });
+
+  it("formats connected model safely including null and $&, and ready file counts", () => {
+    expect(talkLines("connected", { model: null, files: 0 })).toEqual([
+      "Yay, I found your phone!",
+    ]);
+    expect(talkLines("connected", { model: "Pixel $& 8", files: 0 })).toEqual([
+      "Yay, I found your Pixel $& 8!",
+    ]);
+    expect(talkLines("ready", { model: "Pixel 8", files: 0 })).toEqual([
+      "I found 0 files. Shall I pack them up?",
+    ]);
+    expect(talkLines("ready", { model: "Pixel 8", files: 1 })).toEqual([
+      "I found 1 file. Shall I pack it up?",
+    ]);
+    expect(talkLines("ready", { model: "Pixel 8", files: 12_480 })).toEqual([
+      "I found 12,480 files. Shall I pack them up?",
+    ]);
+  });
+});
+
+describe("errorWords", () => {
+  it("maps failed errors by place keeping technical details untouched, and passes other codes through", () => {
+    const tech = "exit status 126: find: exec stat: Argument list too long";
+    const expectedByPlace: Record<ErrorPlace, string> = {
+      status: "Moota could not check for your phone.",
+      download:
+        "The tool from Google could not be downloaded. Check your internet connection and try again.",
+      scan: "Moota could not finish looking through your phone.",
+      ready: "That folder could not be used. Choose another one or try again.",
+      backup: "The backup could not carry on.",
+    };
+    const places: ErrorPlace[] = [
+      "status",
+      "download",
+      "scan",
+      "ready",
+      "backup",
+    ];
+    for (const place of places) {
+      expect(errorWords({ code: "failed", message: tech }, place)).toEqual({
+        sentence: expectedByPlace[place],
+        details: tech,
+      });
+      expect(errorWords({ code: "failed", message: "   " }, place)).toEqual({
+        sentence: expectedByPlace[place],
+        details: null,
+      });
+    }
+
+    const ownCodes: ErrorCode[] = ["busy", "stopped", "unplugged", "badInput"];
+    for (const code of ownCodes) {
+      for (const place of places) {
+        expect(
+          errorWords({ code, message: "Plain message." }, place),
+        ).toEqual({
+          sentence: "Plain message.",
+          details: null,
+        });
+      }
+    }
   });
 });

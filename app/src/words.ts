@@ -1,4 +1,196 @@
-import type { Kind } from "./api";
+import type { AppError, Kind } from "./api";
+import type { MascotPose } from "./parts/Mascot";
+
+export type Stage =
+  | "starting"
+  | "toolNeeded"
+  | "fetchingTool"
+  | "noPhone"
+  | "allow"
+  | "offline"
+  | "several"
+  | "connected"
+  | "connectProblem"
+  | "scanProblem"
+  | "looking"
+  | "ready"
+  | "nothingFound"
+  | "workingOut"
+  | "photos"
+  | "videos"
+  | "music"
+  | "documents"
+  | "chats"
+  | "other"
+  | "pausing"
+  | "paused"
+  | "unplugged"
+  | "allowAgain"
+  | "allPacked"
+  | "someLeft"
+  | "nothingNew"
+  | "notFinished"
+  | "backupProblem";
+
+export interface TalkEntry {
+  pose: MascotPose | "keep";
+  lines: readonly [string, ...string[]];
+}
+
+export interface TalkDetails {
+  model: string | null;
+  files: number;
+}
+
+export type ErrorPlace = "status" | "download" | "scan" | "ready" | "backup";
+
+export const TALK: Record<Stage, TalkEntry> = {
+  starting: {
+    pose: "waiting",
+    lines: ["Hello! I'm Moota. Let me look for your phone."],
+  },
+  toolNeeded: {
+    pose: "asking",
+    lines: [
+      "To talk to your phone, I need a small tool from Google. Shall I fetch it?",
+    ],
+  },
+  fetchingTool: {
+    pose: "looking",
+    lines: [
+      "I'm fetching a small tool from Google, so I can talk to your phone.",
+    ],
+  },
+  noPhone: {
+    pose: "waiting",
+    lines: [
+      "Hello! I'm Moota. Plug in your phone and I'll pack its files.",
+      "Got the cable? These steps help your phone say hello to me.",
+    ],
+  },
+  allow: {
+    pose: "asking",
+    lines: [
+      "Your phone is asking about me. Tap Allow and I can start looking.",
+    ],
+  },
+  offline: {
+    pose: "unplugged",
+    lines: ["I can almost hear your phone. Could you plug it in again?"],
+  },
+  several: {
+    pose: "ready",
+    lines: ["So many phones! Which one shall I pack?"],
+  },
+  connected: {
+    pose: "connected",
+    lines: ["Yay, I found your {model}!"],
+  },
+  connectProblem: {
+    pose: "oops",
+    lines: ["Something got in my way. Shall we try again?"],
+  },
+  scanProblem: {
+    pose: "oops",
+    lines: [
+      "I got stuck while looking through your phone. Shall we try again?",
+    ],
+  },
+  looking: {
+    pose: "looking",
+    lines: [
+      "I'm looking in every folder I can open.",
+      "Lots to see here. A full phone can take a few minutes.",
+      "I'm only looking. Nothing on your phone changes.",
+    ],
+  },
+  ready: {
+    pose: "ready",
+    lines: ["I found {files} files. Shall I pack them up?"],
+  },
+  nothingFound: {
+    pose: "oops",
+    lines: ["I looked, but I found no files to pack."],
+  },
+  workingOut: {
+    pose: "looking",
+    lines: ["Let me check what I've packed before."],
+  },
+  photos: {
+    pose: "photos",
+    lines: [
+      "Say cheese! Your photos are coming with me.",
+      "I check every file after I copy it.",
+    ],
+  },
+  videos: {
+    pose: "videos",
+    lines: [
+      "Lights, camera, packing!",
+      "Videos are heavy, so this part can take longer.",
+    ],
+  },
+  music: {
+    pose: "music",
+    lines: ["I'm humming along while I pack your songs."],
+  },
+  documents: {
+    pose: "documents",
+    lines: ["Glasses on. I'm packing your documents."],
+  },
+  chats: {
+    pose: "chats",
+    lines: ["I'm packing chat photos and voice notes."],
+  },
+  other: {
+    pose: "other",
+    lines: ["Odds and ends come too."],
+  },
+  pausing: {
+    pose: "keep",
+    lines: ["Just finishing what's in my hands."],
+  },
+  paused: {
+    pose: "paused",
+    lines: ["A little nap. Wake me when you want to carry on."],
+  },
+  unplugged: {
+    pose: "unplugged",
+    lines: [
+      "Oops, the cable came out. Plug it in and I'll carry on from here.",
+    ],
+  },
+  allowAgain: {
+    pose: "asking",
+    lines: [
+      "Your phone is asking about me again. Tap Allow and I'll carry on.",
+    ],
+  },
+  allPacked: {
+    pose: "done",
+    lines: ["All packed! I copied and checked every file I found."],
+  },
+  someLeft: {
+    pose: "ready",
+    lines: [
+      "Packing is done, but some things stayed behind. Have a look below.",
+    ],
+  },
+  nothingNew: {
+    pose: "done",
+    lines: ["Nothing new to pack. Your backup is up to date."],
+  },
+  notFinished: {
+    pose: "oops",
+    lines: [
+      "I didn't get to the end. Start again and I'll skip what I already have.",
+    ],
+  },
+  backupProblem: {
+    pose: "oops",
+    lines: ["Something stopped me. Try again and I'll carry on from there."],
+  },
+};
 
 const BYTE_UNITS = ["KB", "MB", "GB", "TB", "PB"] as const;
 const NUMBER_FORMAT = new Intl.NumberFormat("en");
@@ -174,4 +366,54 @@ export function placeName(line: string): string {
   }
   const unquoted = stripMatchingQuotes(raw);
   return unquoted.length > 0 ? unquoted : line;
+}
+
+export function talkLines(
+  stage: Stage,
+  details: TalkDetails,
+): readonly [string, ...string[]] {
+  if (stage === "connected") {
+    const model = details.model;
+    if (model === null || model.trim() === "") {
+      return ["Yay, I found your phone!"];
+    }
+    // Function replacement keeps literal sequences like "$&" intact.
+    return [TALK.connected.lines[0].replace("{model}", () => model)];
+  }
+  if (stage === "ready") {
+    if (details.files === 1) {
+      return ["I found 1 file. Shall I pack it up?"];
+    }
+    return [
+      TALK.ready.lines[0].replace("{files}", () =>
+        NUMBER_FORMAT.format(details.files),
+      ),
+    ];
+  }
+  return TALK[stage].lines;
+}
+
+const FAILED_SENTENCES: Record<ErrorPlace, string> = {
+  status: "Moota could not check for your phone.",
+  download:
+    "The tool from Google could not be downloaded. Check your internet connection and try again.",
+  scan: "Moota could not finish looking through your phone.",
+  ready: "That folder could not be used. Choose another one or try again.",
+  backup: "The backup could not carry on.",
+};
+
+export function errorWords(
+  error: AppError,
+  during: ErrorPlace,
+): { sentence: string; details: string | null } {
+  if (error.code === "failed") {
+    return {
+      sentence: FAILED_SENTENCES[during],
+      details: error.message.trim().length > 0 ? error.message : null,
+    };
+  }
+  return {
+    sentence: error.message,
+    details: null,
+  };
 }

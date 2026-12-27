@@ -1,0 +1,61 @@
+.bubble {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--track);
+  border-radius: var(--radius-md);
+  color: var(--ink);
+  font-family: var(--font-text);
+  font-size: 15px;
+  line-height: 1.45;
+  padding: var(--space-3) var(--space-4);
+  user-select: text;
+}
+
+.bubble::before {
+  content: "";
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--surface);
+  border: 1px solid var(--track);
+  transform: rotate(45deg);
+}
+
+.left::before {
+  left: -7px;
+  top: 50%;
+  margin-top: -6px;
+  border-top: 0;
+  border-right: 0;
+}
+
+.down::before {
+  bottom: -7px;
+  left: 50%;
+  margin-left: -6px;
+  border-top: 0;
+  border-left: 0;
+}
+
+.lines {
+  display: grid;
+}
+
+.line {
+  grid-area: 1 / 1;
+  visibility: hidden;
+  opacity: 0;
+  overflow-wrap: anywhere;
+  transition: opacity 180ms ease;
+}
+
+.current {
+  visibility: visible;
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .line {
+    transition: none;
+  }
+}

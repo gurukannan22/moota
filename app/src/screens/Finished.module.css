@@ -30,6 +30,12 @@
   gap: var(--space-1);
 }
 
+.bubbleWrap {
+  width: fit-content;
+  max-width: 420px;
+  margin-top: var(--space-1);
+}
+
 .subtitle {
   font-size: 14px;
   color: var(--muted);
@@ -118,4 +124,15 @@
   font-size: 14px;
   color: var(--alert);
   overflow-wrap: anywhere;
+}
+
+@media (max-height: 599px) {
+  .body {
+    padding: var(--space-4) var(--space-8) var(--space-3);
+    gap: var(--space-3);
+  }
+
+  .footer {
+    padding: var(--space-3) var(--space-8) var(--space-4);
+  }
 }
