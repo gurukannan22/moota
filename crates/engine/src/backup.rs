@@ -1,6 +1,6 @@
 //! Lists the phone's shared storage, copies it, and checks every copy against the phone.
 
-use crate::adb::{quote, Error, Server, Sync, MAX_COMMAND};
+use crate::adb::{quote, Error, Server, Sync, MAX_COMMAND, MAX_PATH};
 use crate::names::{as_text, local_path, Taken};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -93,7 +93,7 @@ pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
         // No path from find contains "//", so it marks the start of each record safely,
         // even if a file name holds a line break.
         command.extend(b" -type f -exec stat -c '//%s/%Y/%n' {} +");
-        let out = server.shell(serial, &command)?;
+        let out = server.shell(serial, &command, server.command_quiet_limit())?;
         let complaints = String::from_utf8_lossy(&out.stderr);
         let complaints: Vec<_> = complaints.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         // Check status before parsing so a killed SD card's half record skips only that card.
@@ -147,7 +147,7 @@ fn listing_failure(status: u8, files_found: usize, complaints: &[&str]) -> Optio
 }
 
 fn find_roots(server: &Server, serial: &str) -> Result<Vec<Root>> {
-    let out = server.shell(serial, b"readlink -f /sdcard; ls -1 /storage")?;
+    let out = server.shell(serial, b"readlink -f /sdcard; ls -1 /storage", server.command_quiet_limit())?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut lines = text.lines();
     let internal = lines.next().unwrap_or("").trim();
@@ -346,6 +346,16 @@ impl<'a> Job<'a> {
     ) -> Result<Vec<&'f PhoneFile>> {
         let mut pending = Vec::new();
         for &file in batch {
+            if file.path.len() > MAX_PATH {
+                report.failed.push(Problem {
+                    path: as_text(&file.path),
+                    reason: format!(
+                        "its path is too long for adb to send ({} bytes, the limit is {MAX_PATH})",
+                        file.path.len()
+                    ),
+                });
+                continue;
+            }
             let (part, out) = self.create_part()?;
             match self.fetch(file, out, state, progress, may_retry) {
                 Ok((sha256, size)) => pending.push(Pending { file, part, sha256, size }),
@@ -358,14 +368,28 @@ impl<'a> Job<'a> {
             }
         }
 
-        let paths: Vec<&[u8]> = pending.iter().map(|p| p.file.path.as_slice()).collect();
-        let sums = self.phone_sums(&paths)?;
+        let files: Vec<(&[u8], u64)> = pending
+            .iter()
+            .map(|p| (p.file.path.as_slice(), p.size.max(p.file.size)))
+            .collect();
+        let sums = self.phone_sums(&files)?;
         let mut again = Vec::new();
         for (item, sum) in pending.into_iter().zip(sums) {
             if sum.as_deref() == Some(item.sha256.as_str()) {
-                self.keep(&item)?;
-                report.copied += 1;
-                report.copied_bytes += item.size;
+                match self.keep(&item) {
+                    Ok(()) => {
+                        report.copied += 1;
+                        report.copied_bytes += item.size;
+                    }
+                    Err(err) if is_local_path_too_long(&err) => {
+                        let _ = self.delete_part(&item.part);
+                        report.failed.push(Problem {
+                            path: as_text(&item.file.path),
+                            reason: "its path is too long to save on this computer; a backup folder with a shorter path may help".into(),
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
             } else {
                 self.delete_part(&item.part)?;
                 if may_retry {
@@ -445,23 +469,25 @@ impl<'a> Job<'a> {
     }
 
     /// Asks the phone to checksum files, in order. `None` means the phone could not read one.
-    fn phone_sums(&self, paths: &[&[u8]]) -> Result<Vec<Option<String>>> {
-        let mut sums = Vec::with_capacity(paths.len());
-        let mut rest = paths;
+    fn phone_sums(&self, files: &[(&[u8], u64)]) -> Result<Vec<Option<String>>> {
+        let mut sums = Vec::with_capacity(files.len());
+        let mut rest = files;
         while !rest.is_empty() {
             let mut command = b"for f in".to_vec();
             let mut count = 0;
-            for path in rest {
+            let mut largest = 0u64;
+            for &(path, size) in rest {
                 let word = quote(path);
                 if count > 0 && command.len() + word.len() > MAX_COMMAND {
                     break;
                 }
                 command.push(b' ');
                 command.extend(word);
+                largest = largest.max(size);
                 count += 1;
             }
             command.extend(b"; do sha256sum < \"$f\" || echo unreadable; done");
-            let out = self.server.shell(self.serial, &command)?;
+            let out = self.server.shell(self.serial, &command, self.server.checksum_quiet_limit(largest))?;
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             let lines: Vec<&str> = text.lines().collect();
             if lines.len() != count {
@@ -485,12 +511,45 @@ impl<'a> Job<'a> {
         };
         let target = self.files_path(&local);
         fs::create_dir_all(target.parent().expect("always inside Files"))?;
-        if target.exists() {
+        let moved_old = if target.exists() {
             let old = free_older_path(self.folder, &self.stamp, &local)?;
-            fs::create_dir_all(old.parent().expect("always inside Older versions"))?;
+            let older_base = self.folder.join("Older versions");
+            let old_parent = old.parent().expect("always inside Older versions");
+            let created_dirs = created_older_dirs(&older_base, old_parent);
+            fs::create_dir_all(old_parent)?;
             fs::rename(&target, &old)?;
+            Some((old, created_dirs))
+        } else {
+            None
+        };
+        if let Err(err) = fs::rename(&item.part, &target) {
+            let mut message = format!("could not save {}", target.display());
+            if let Some((old, created_dirs)) = moved_old {
+                // Use symlink_metadata so even a broken symlink at target is never overwritten.
+                let target_absent = matches!(
+                    fs::symlink_metadata(&target),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                );
+                if target_absent {
+                    match fs::rename(&old, &target) {
+                        Ok(()) => {
+                            for dir in created_dirs {
+                                let _ = fs::remove_dir(dir);
+                            }
+                        }
+                        Err(restore_err) => {
+                            message = format!(
+                                "{message} (could not restore the previous copy ({restore_err}); it is still at {})",
+                                old.display()
+                            );
+                        }
+                    }
+                } else {
+                    message = format!("{message} (the previous copy is still at {})", old.display());
+                }
+            }
+            return Err(err).context(message);
         }
-        fs::rename(&item.part, &target).with_context(|| format!("could not save {}", target.display()))?;
         self.owned_parts.remove(&item.part);
         let entry = Entry {
             phone: key.clone(),
@@ -559,6 +618,32 @@ fn remove_leftover_parts(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_local_path_too_long(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidFilename)
+    })
+}
+
+/// Collects folders under "Older versions" (deepest first, down to the stamp folder)
+/// that do not yet exist, so a failed move can clean up only what it created.
+fn created_older_dirs(older_base: &Path, parent: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cur = parent;
+    while cur != older_base && cur.starts_with(older_base) {
+        if cur.exists() {
+            break;
+        }
+        dirs.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    dirs
 }
 
 fn free_older_path(folder: &Path, stamp: &str, local: &str) -> Result<PathBuf> {
@@ -708,5 +793,57 @@ mod tests {
         let again = FolderLock::take(dir.path()).unwrap();
         drop(again);
         drop(leaked);
+    }
+
+    #[test]
+    fn keep_restores_old_copy_when_moving_new_copy_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new("127.0.0.1:1".parse().unwrap());
+        let mut job = Job::open(&server, "FAKE", dir.path()).unwrap();
+        let file = PhoneFile {
+            path: b"/storage/emulated/0/note.txt".to_vec(),
+            size: 3,
+            modified: 1_700_000_001,
+            relative: "Internal storage/note.txt".into(),
+        };
+
+        let part1 = dir.path().join("Unfinished/moota-0.part");
+        fs::write(&part1, b"one").unwrap();
+        job.owned_parts.insert(part1.clone());
+        job.keep(&Pending { file: &file, part: part1, sha256: "a".repeat(64), size: 3 }).unwrap();
+
+        let missing = dir.path().join("Unfinished/moota-missing.part");
+        let err = job
+            .keep(&Pending { file: &file, part: missing, sha256: "b".repeat(64), size: 3 })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("could not save"), "err was: {err:#}");
+        assert_eq!(fs::read(dir.path().join("Files/Internal storage/note.txt")).unwrap(), b"one");
+        let entries = read_catalog(&dir.path().join(CATALOG)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.get("/storage/emulated/0/note.txt").unwrap().sha256, "a".repeat(64));
+        let older = dir.path().join("Older versions");
+        assert!(!older.join(&job.stamp).exists());
+        assert!(fs::read_dir(&older).map_or(true, |mut r| r.next().is_none()));
+
+        let part2 = dir.path().join("Unfinished/moota-1.part");
+        fs::write(&part2, b"two").unwrap();
+        job.owned_parts.insert(part2.clone());
+        job.keep(&Pending { file: &file, part: part2, sha256: "b".repeat(64), size: 3 }).unwrap();
+        assert_eq!(fs::read(dir.path().join("Files/Internal storage/note.txt")).unwrap(), b"two");
+        let old_copy = older.join(&job.stamp).join("Internal storage/note.txt");
+        assert_eq!(fs::read(old_copy).unwrap(), b"one");
+    }
+
+    #[test]
+    fn local_path_too_long_matches_only_invalid_filename() {
+        let too_long = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::InvalidFilename))
+            .context("could not save file");
+        let denied = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .context("could not save file");
+        let full = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            .context("could not save file");
+        assert!(is_local_path_too_long(&too_long));
+        assert!(!is_local_path_too_long(&denied));
+        assert!(!is_local_path_too_long(&full));
     }
 }

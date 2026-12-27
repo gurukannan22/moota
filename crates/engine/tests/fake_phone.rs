@@ -43,6 +43,8 @@ struct Faults {
     corrupt_always: HashSet<Vec<u8>>,
     refuse_recv: HashMap<Vec<u8>, String>,
     cut_find_root: HashSet<Vec<u8>>,
+    silent_find_root: HashSet<Vec<u8>>,
+    checksum_delay: Option<Duration>,
     find_status: HashMap<Vec<u8>, FindOverride>,
     transport_fail_after: Option<usize>,
 }
@@ -52,6 +54,8 @@ struct Shared {
     shim_path: OsString,
     stop: AtomicBool,
     stall_release: AtomicBool,
+    silent_find_release: AtomicBool,
+    checksum_delay_release: AtomicBool,
     faults: Mutex<Faults>,
 }
 
@@ -81,6 +85,8 @@ impl FakePhone {
             shim_path,
             stop: AtomicBool::new(false),
             stall_release: AtomicBool::new(true),
+            silent_find_release: AtomicBool::new(true),
+            checksum_delay_release: AtomicBool::new(true),
             faults: Mutex::new(Faults::default()),
         });
 
@@ -174,6 +180,22 @@ impl FakePhone {
         }
     }
 
+    fn set_silent_find(&self, root: &[u8], silent: bool) {
+        let mut faults = self.shared.faults.lock().expect("lock");
+        if silent {
+            faults.silent_find_root.insert(root.to_vec());
+        } else {
+            faults.silent_find_root.remove(root);
+        }
+        self.shared.silent_find_release.store(faults.silent_find_root.is_empty(), Ordering::SeqCst);
+    }
+
+    fn set_checksum_delay(&self, delay: Option<Duration>) {
+        let mut faults = self.shared.faults.lock().expect("lock");
+        self.shared.checksum_delay_release.store(delay.is_none(), Ordering::SeqCst);
+        faults.checksum_delay = delay;
+    }
+
     fn set_find_status(&self, root: &[u8], status: u8, stderr: &[u8]) {
         let ov = FindOverride { status, stderr: stderr.to_vec(), truncate_stdout: false };
         self.shared.faults.lock().expect("lock").find_status.insert(root.to_vec(), ov);
@@ -198,6 +220,8 @@ impl Drop for FakePhone {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.stall_release.store(true, Ordering::SeqCst);
+        self.shared.silent_find_release.store(true, Ordering::SeqCst);
+        self.shared.checksum_delay_release.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
@@ -405,16 +429,27 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
         let root = extract_find_root(command);
         (faults.aliases.clone(), root)
     };
-    let (cut_find, override_status) = {
+    let (cut_find, silent_find, checksum_delay, override_status) = {
         let faults = shared.faults.lock().expect("lock");
-        match find_root.as_deref() {
+        let (cut, silent, ov) = match find_root.as_deref() {
             Some(root) => (
                 faults.cut_find_root.contains(root),
+                faults.silent_find_root.contains(root),
                 faults.find_status.get(root).cloned(),
             ),
-            None => (false, None),
-        }
+            None => (false, false, None),
+        };
+        let delay = if is_checksum_command(command) { faults.checksum_delay } else { None };
+        (cut, silent, delay, ov)
     };
+
+    if silent_find {
+        wait_bounded(shared, &shared.silent_find_release, Duration::from_secs(5));
+        return Ok(());
+    }
+    if let Some(delay) = checksum_delay {
+        wait_bounded(shared, &shared.checksum_delay_release, delay);
+    }
 
     let mapped = map_to_disk(command, &shared.disk_storage, &aliases);
     let output = Command::new("sh")
@@ -461,6 +496,12 @@ fn handle_sync(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
             Err(e) => return Err(e),
         }
         let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        // Real adbd rejects long RECV paths and closes without reading the path bytes.
+        if &head[..4] == b"RECV" && len > adb::MAX_PATH {
+            shared.faults.lock().expect("lock").recv_log.push(vec![b'?'; len.min(adb::MAX_PATH + 1)]);
+            send_sync_packet(stream, b"FAIL", b"path too long")?;
+            return stream.flush();
+        }
         let mut path = vec![0u8; len];
         stream.read_exact(&mut path)?;
         if &head[..4] != b"RECV" {
@@ -510,13 +551,7 @@ fn handle_sync(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                 send_sync_packet(stream, b"DATA", chunk)?;
             }
             stream.flush()?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline
-                && !shared.stop.load(Ordering::SeqCst)
-                && !shared.stall_release.load(Ordering::SeqCst)
-            {
-                thread::sleep(Duration::from_millis(25));
-            }
+            wait_bounded(shared, &shared.stall_release, Duration::from_secs(5));
             return Ok(());
         }
 
@@ -564,6 +599,20 @@ fn send_sync_packet(stream: &mut TcpStream, tag: &[u8; 4], data: &[u8]) -> io::R
     stream.write_all(tag)?;
     stream.write_all(&(data.len() as u32).to_le_bytes())?;
     stream.write_all(data)
+}
+
+fn wait_bounded(shared: &Shared, release: &AtomicBool, max: Duration) {
+    let deadline = Instant::now() + max.min(Duration::from_secs(5));
+    while Instant::now() < deadline
+        && !shared.stop.load(Ordering::SeqCst)
+        && !release.load(Ordering::SeqCst)
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn is_checksum_command(command: &[u8]) -> bool {
+    command.starts_with(b"for f in ") && command.ends_with(b"; do sha256sum < \"$f\" || echo unreadable; done")
 }
 
 /// Extracts the single-quoted root path from `find '<root>' ...`.
@@ -1210,4 +1259,185 @@ fn r_stalled_transfer_times_out_as_lost_and_rerun_finishes() {
     assert!(report.failed.is_empty());
     assert_eq!(fs::read(dest.path().join("Files/Internal storage/small.bin")).unwrap(), b"small");
     assert_eq!(fs::read(dest.path().join("Files/Internal storage/big.bin")).unwrap(), big);
+}
+
+#[test]
+fn s_silent_listing_times_out_as_lost() {
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/a.txt", b"alpha", 1_700_000_001);
+    phone.set_silent_find(INTERNAL_ROOT, true);
+
+    let server = phone.server().with_command_quiet_limit(Duration::from_millis(250));
+    let started = Instant::now();
+    let err = backup::scan(&server, phone.serial()).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+    let lost = err.chain().find_map(|c| c.downcast_ref::<adb::Error>()).expect("adb::Error");
+    assert!(matches!(lost, adb::Error::Lost(_)), "got {lost:?}");
+    assert!(lost.to_string().contains("stopped responding"), "got {lost}");
+}
+
+#[test]
+fn t_silent_checksum_times_out_as_lost_and_rerun_finishes() {
+    let phone = FakePhone::start();
+    phone.put(b"/storage/emulated/0/small.txt", b"small", 1_700_000_001);
+
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    phone.set_checksum_delay(Some(Duration::from_secs(5)));
+    let server = phone.server().with_command_quiet_limit(Duration::from_millis(250));
+    let started = Instant::now();
+    let err = backup::run(&server, phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+    let lost = err.chain().find_map(|c| c.downcast_ref::<adb::Error>()).expect("adb::Error");
+    assert!(matches!(lost, adb::Error::Lost(_)), "got {lost:?}");
+    assert!(lost.to_string().contains("stopped responding"), "got {lost}");
+    assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
+    assert!(!dest.path().join("Files/Internal storage/small.txt").exists());
+    assert_no_part_files(dest.path());
+
+    phone.set_checksum_delay(None);
+    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    assert!(report.finished);
+    assert!(report.failed.is_empty());
+    assert_eq!(fs::read(dest.path().join("Files/Internal storage/small.txt")).unwrap(), b"small");
+}
+
+#[test]
+fn u_slow_checksum_for_big_file_gets_extra_time() {
+    let phone = FakePhone::start();
+    let big = pattern_bytes(200_000);
+    phone.put(b"/storage/emulated/0/big.bin", &big, 1_700_000_001);
+
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    phone.set_checksum_delay(Some(Duration::from_secs(1)));
+    let server = phone
+        .server()
+        .with_command_quiet_limit(Duration::from_millis(250))
+        .with_checksum_speed(50_000);
+    let report = backup::run(&server, phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    assert!(report.finished);
+    assert!(report.failed.is_empty());
+    assert_eq!(fs::read(dest.path().join("Files/Internal storage/big.bin")).unwrap(), big);
+}
+
+#[test]
+fn v_long_path_is_skipped_without_stopping_or_reconnecting() {
+    let folder = "ப".repeat(60); // 180 UTF-8 bytes (< 255)
+    let nested = format!("/storage/emulated/0/a/{folder}/{folder}/{folder}/{folder}/{folder}/");
+    let long_1025 = format!("{nested}{}a.txt", "ப".repeat(31));
+    let exact_1024 = format!("{nested}{}.txt", "ப".repeat(31));
+    assert_eq!(long_1025.len(), 1025);
+    assert_eq!(exact_1024.len(), 1024);
+    assert!(long_1025.split('/').all(|part| part.len() < 255));
+    assert!(exact_1024.split('/').all(|part| part.len() < 255));
+
+    let reason = "its path is too long for adb to send (1025 bytes, the limit is 1024)";
+    let phone = FakePhone::start();
+    phone.put_aliased(long_1025.as_bytes(), "emulated/0/__long_1025.txt", b"too long", 1_700_000_001);
+    // An ordinary neighbour is used in backup::run because macOS caps whole paths at 1,024 bytes.
+    phone.put(b"/storage/emulated/0/z.txt", b"ok bytes", 1_700_000_002);
+
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    assert!(report.finished);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].path, long_1025);
+    assert_eq!(report.failed[0].reason, reason);
+    assert_eq!(fs::read(dest.path().join("Files/Internal storage/z.txt")).unwrap(), b"ok bytes");
+    let sent = phone.recv_log();
+    assert!(!sent.contains(&long_1025.as_bytes().to_vec()));
+    assert!(sent.contains(&b"/storage/emulated/0/z.txt".to_vec()));
+
+    let dest_bin = TempDir::new().unwrap();
+    let out = run_binary(phone.addr(), &[OsStr::new("backup"), dest_bin.path().as_os_str()]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains(reason), "stdout: {stdout}");
+    assert!(!stdout.contains(RECONNECT), "stdout: {stdout}");
+    assert!(!stderr.contains(RECONNECT), "stderr: {stderr}");
+
+    // Test the 1,024 / 1,025 byte boundary directly over sync so macOS PATH_MAX cannot interfere.
+    phone.put_aliased(exact_1024.as_bytes(), "emulated/0/__exact_1024.txt", b"exact 1024", 1_700_000_003);
+    phone.clear_recv_log();
+    let mut sync = phone.server().sync(phone.serial()).unwrap();
+    let mut got = Vec::new();
+    sync.receive(exact_1024.as_bytes(), |piece| {
+        got.extend_from_slice(piece);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, b"exact 1024");
+    match sync.receive(long_1025.as_bytes(), |_| Ok(())) {
+        Err(adb::Error::Refused(msg)) => assert_eq!(msg, reason),
+        Ok(()) => panic!("expected Refused"),
+        Err(other) => panic!("expected Refused, got {other:?}"),
+    }
+    assert_eq!(phone.recv_log(), vec![exact_1024.as_bytes().to_vec()]);
+    drop(sync);
+
+    // Fake phone must match adbd: FAIL "path too long" and close without reading the path.
+    let mut raw = TcpStream::connect(phone.addr()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_hex_block(&mut raw, format!("host:transport:{SERIAL}").as_bytes()).unwrap();
+    let mut okay = [0u8; 4];
+    raw.read_exact(&mut okay).unwrap();
+    assert_eq!(&okay, b"OKAY");
+    write_hex_block(&mut raw, b"sync:").unwrap();
+    raw.read_exact(&mut okay).unwrap();
+    assert_eq!(&okay, b"OKAY");
+    let mut head = [0u8; 8];
+    head[..4].copy_from_slice(b"RECV");
+    head[4..].copy_from_slice(&1025u32.to_le_bytes());
+    raw.write_all(&head).unwrap();
+    raw.flush().unwrap();
+    let mut fail_head = [0u8; 8];
+    raw.read_exact(&mut fail_head).unwrap();
+    assert_eq!(&fail_head[..4], b"FAIL");
+    let fail_len = u32::from_le_bytes([fail_head[4], fail_head[5], fail_head[6], fail_head[7]]) as usize;
+    let mut fail_body = vec![0u8; fail_len];
+    raw.read_exact(&mut fail_body).unwrap();
+    assert_eq!(&fail_body, b"path too long");
+    let mut eof = [0u8; 1];
+    assert_eq!(raw.read(&mut eof).unwrap(), 0);
+    assert!(phone.recv_log().iter().any(|p| p.len() == 1025));
+}
+
+// macOS caps whole paths at 1,024 bytes, so a 1,024-byte phone path cannot fit inside a backup folder.
+#[cfg(target_os = "macos")]
+#[test]
+fn w_exact_1024_byte_path_that_cannot_fit_locally_does_not_stop_backup() {
+    let folder = "ப".repeat(60); // 180 UTF-8 bytes (< 255)
+    let nested = format!("/storage/emulated/0/a/{folder}/{folder}/{folder}/{folder}/{folder}/");
+    let exact_1024 = format!("{nested}{}.txt", "ப".repeat(31));
+    assert_eq!(exact_1024.len(), 1024);
+    assert!(exact_1024.split('/').all(|part| part.len() < 255));
+
+    let reason = "its path is too long to save on this computer; a backup folder with a shorter path may help";
+    let phone = FakePhone::start();
+    phone.put_aliased(exact_1024.as_bytes(), "emulated/0/__exact_1024.txt", b"exact 1024", 1_700_000_001);
+    phone.put(b"/storage/emulated/0/z.txt", b"ok bytes", 1_700_000_002);
+
+    let dest = TempDir::new().unwrap();
+    let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
+    let report1 = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    assert!(report1.finished);
+    assert_eq!(report1.copied, 1);
+    assert_eq!(fs::read(dest.path().join("Files/Internal storage/z.txt")).unwrap(), b"ok bytes");
+    assert_eq!(report1.failed.len(), 1);
+    assert_eq!(report1.failed[0].path, exact_1024);
+    assert_eq!(report1.failed[0].reason, reason);
+    assert!(phone.recv_log().contains(&exact_1024.as_bytes().to_vec()));
+    assert_no_part_files(dest.path());
+
+    let report2 = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    assert!(report2.finished);
+    assert_eq!(report2.already_had, 1);
+    assert_eq!(report2.copied, 0);
+    assert_eq!(report2.failed.len(), 1);
+    assert_eq!(report2.failed[0].path, exact_1024);
+    assert_eq!(report2.failed[0].reason, reason);
+    assert_no_part_files(dest.path());
 }

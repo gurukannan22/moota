@@ -13,8 +13,14 @@ use std::time::Duration;
 const MAX_CHUNK: usize = 64 * 1024;
 /// How long a sync connection may stay silent before it is treated as lost.
 const DEFAULT_QUIET_LIMIT: Duration = Duration::from_secs(60);
+/// How long a listing or other shell command may stay silent before it is treated as lost.
+const DEFAULT_COMMAND_QUIET_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// Conservative read speed assumed when sizing checksum silence limits (bytes per second).
+const DEFAULT_CHECKSUM_SPEED: u64 = 4 * 1024 * 1024;
 /// The longest shell command we send. The protocol allows 65,535 bytes.
 pub const MAX_COMMAND: usize = 30_000;
+/// Android's adb daemon refuses any sync path longer than this.
+pub const MAX_PATH: usize = 1024;
 
 #[derive(Debug)]
 pub enum Error {
@@ -40,6 +46,13 @@ impl std::error::Error for Error {}
 
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
+        let e = match e.kind() {
+            // Windows/Linux report TimedOut and macOS reports WouldBlock for socket timeouts.
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                io::Error::new(io::ErrorKind::TimedOut, "the phone stopped responding")
+            }
+            _ => e,
+        };
         Error::Lost(e)
     }
 }
@@ -61,6 +74,8 @@ pub struct Device {
 pub struct Server {
     addr: SocketAddr,
     quiet_limit: Duration,
+    command_quiet_limit: Duration,
+    checksum_speed: u64,
 }
 
 pub struct ShellOutput {
@@ -71,7 +86,12 @@ pub struct ShellOutput {
 
 impl Server {
     pub fn new(addr: SocketAddr) -> Self {
-        Server { addr, quiet_limit: DEFAULT_QUIET_LIMIT }
+        Server {
+            addr,
+            quiet_limit: DEFAULT_QUIET_LIMIT,
+            command_quiet_limit: DEFAULT_COMMAND_QUIET_LIMIT,
+            checksum_speed: DEFAULT_CHECKSUM_SPEED,
+        }
     }
 
     /// Sets how long a sync connection may stay silent before it is treated as lost.
@@ -80,9 +100,32 @@ impl Server {
         self
     }
 
+    /// Sets how long a shell command may stay silent before it is treated as lost.
+    pub fn with_command_quiet_limit(mut self, limit: Duration) -> Self {
+        self.command_quiet_limit = limit;
+        self
+    }
+
+    /// Sets the assumed checksum read speed in bytes per second. Zero is treated as 1.
+    pub fn with_checksum_speed(mut self, bytes_per_second: u64) -> Self {
+        self.checksum_speed = bytes_per_second.max(1);
+        self
+    }
+
+    pub fn command_quiet_limit(&self) -> Duration {
+        self.command_quiet_limit
+    }
+
+    /// Silence limit for a checksum command whose largest file has `largest` bytes.
+    pub fn checksum_quiet_limit(&self, largest: u64) -> Duration {
+        self.command_quiet_limit.saturating_add(Duration::from_secs(largest / self.checksum_speed))
+    }
+
     fn connect(&self) -> Result<TcpStream> {
         let stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))?;
         stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(self.quiet_limit))?;
+        stream.set_write_timeout(Some(self.quiet_limit))?;
         Ok(stream)
     }
 
@@ -97,11 +140,8 @@ impl Server {
         Ok(parse_devices(&String::from_utf8_lossy(&list)))
     }
 
-    fn open(&self, serial: &str, service: &[u8], read_timeout: Option<Duration>) -> Result<TcpStream> {
+    fn open(&self, serial: &str, service: &[u8]) -> Result<TcpStream> {
         let mut stream = self.connect()?;
-        if let Some(limit) = read_timeout {
-            stream.set_read_timeout(Some(limit))?;
-        }
         request(&mut stream, format!("host:transport:{serial}").as_bytes()).map_err(lost_if_refused)?;
         request(&mut stream, service).map_err(lost_if_refused)?;
         Ok(stream)
@@ -109,10 +149,15 @@ impl Server {
 
     /// Runs a command on the phone. A connection that ends before the phone reports an
     /// exit status is an error, so a cut-off listing can never look like a complete one.
-    pub fn shell(&self, serial: &str, command: &[u8]) -> Result<ShellOutput> {
+    pub fn shell(&self, serial: &str, command: &[u8], quiet_limit: Duration) -> Result<ShellOutput> {
         let mut service = b"shell,v2,raw:".to_vec();
         service.extend_from_slice(command);
-        let mut stream = self.open(serial, &service, None)?;
+        // Check before open(), which maps refusals to Lost.
+        if service.len() > 0xffff {
+            return Err(Error::Refused("the request to the phone was too long".into()));
+        }
+        let mut stream = self.open(serial, &service)?;
+        stream.set_read_timeout(Some(quiet_limit))?;
         let mut out = ShellOutput { stdout: Vec::new(), stderr: Vec::new(), status: 0 };
         loop {
             let mut head = [0u8; 5];
@@ -137,7 +182,7 @@ impl Server {
     }
 
     pub fn sync(&self, serial: &str) -> Result<Sync> {
-        Ok(Sync { stream: self.open(serial, b"sync:", Some(self.quiet_limit))? })
+        Ok(Sync { stream: self.open(serial, b"sync:")? })
     }
 }
 
@@ -150,6 +195,12 @@ impl Sync {
     /// Sends the contents of one phone file to `sink`, piece by piece.
     /// After any error, drop this connection and open a new one.
     pub fn receive(&mut self, path: &[u8], mut sink: impl FnMut(&[u8]) -> io::Result<()>) -> Result<()> {
+        if path.len() > MAX_PATH {
+            return Err(Error::Refused(format!(
+                "its path is too long for adb to send ({} bytes, the limit is {MAX_PATH})",
+                path.len()
+            )));
+        }
         let mut message = b"RECV".to_vec();
         message.extend_from_slice(&(path.len() as u32).to_le_bytes());
         message.extend_from_slice(path);
@@ -285,5 +336,39 @@ mod tests {
     #[test]
     fn quotes_awkward_paths() {
         assert_eq!(quote(b"it's $HOME"), b"'it'\\''s $HOME'");
+    }
+
+    #[test]
+    fn checksum_quiet_limit_scales_with_file_size() {
+        let server = Server::new("127.0.0.1:1".parse().unwrap());
+        assert_eq!(server.checksum_quiet_limit(0), Duration::from_secs(5 * 60));
+        let twenty_gib = 20u64 * 1024 * 1024 * 1024;
+        assert!(server.checksum_quiet_limit(twenty_gib) >= Duration::from_secs(80 * 60));
+        let zero_speed = server.with_checksum_speed(0).with_command_quiet_limit(Duration::from_secs(1));
+        assert_eq!(zero_speed.checksum_quiet_limit(10), Duration::from_secs(11));
+    }
+
+    #[test]
+    fn timeouts_become_readable_lost_errors() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            match Error::from(io::Error::new(kind, "raw os error")) {
+                Error::Lost(inner) => {
+                    assert_eq!(inner.kind(), io::ErrorKind::TimedOut);
+                    assert!(inner.to_string().contains("stopped responding"));
+                }
+                other => panic!("expected Lost, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn overlong_shell_command_is_refused_without_connecting() {
+        let server = Server::new("127.0.0.1:1".parse().unwrap());
+        let command = vec![b'x'; 0x10000];
+        match server.shell("FAKE", &command, Duration::from_secs(1)) {
+            Err(Error::Refused(_)) => {}
+            Ok(_) => panic!("expected Refused"),
+            Err(other) => panic!("expected Refused, got {other:?}"),
+        }
     }
 }
