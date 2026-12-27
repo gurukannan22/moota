@@ -233,6 +233,106 @@ fn estimate_seconds_left(
     Some(u64::try_from(secs).unwrap_or(u64::MAX))
 }
 
+/// Returns free bytes for `folder`, or for its nearest existing parent if it does not exist yet.
+pub fn free_space(folder: &Path) -> Result<u64> {
+    let mut current = folder;
+    loop {
+        if current.exists() {
+            return fs4::available_space(current)
+                .with_context(|| format!("could not check free space for {}", folder.display()));
+        }
+        match current.parent() {
+            Some(parent) if parent != current => current = parent,
+            _ => {
+                return fs4::available_space(folder).with_context(|| {
+                    format!("could not check free space for {}", folder.display())
+                });
+            }
+        }
+    }
+}
+
+fn folder_name(raw: &str) -> String {
+    let cleaned = raw.replace('/', " ");
+    let safe = local_path(&cleaned);
+    if safe.is_empty() {
+        "Phone".to_string()
+    } else {
+        safe
+    }
+}
+
+fn suffix_index(name: &str, base: &str) -> Option<u64> {
+    if name == base {
+        return Some(1);
+    }
+    let rest = name.strip_prefix(base)?.strip_prefix(' ')?;
+    let n: u64 = rest.parse().ok()?;
+    (n >= 2).then_some(n)
+}
+
+/// Picks a backup folder under `parent` without creating anything on disk.
+/// A folder already used for this phone wins; folders belonging to another phone,
+/// damaged records, and non-directories are skipped.
+pub fn suggest_folder(parent: &Path, serial: &str, model: Option<&str>) -> Result<PathBuf> {
+    if fs::symlink_metadata(parent).is_ok_and(|m| !m.is_dir()) {
+        bail!(
+            "could not use {} as the backup folder because it is not a folder. \
+             Choose another folder",
+            parent.display()
+        );
+    }
+    let raw = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            let s = serial.trim();
+            (!s.is_empty()).then_some(s)
+        })
+        .unwrap_or("Phone");
+    let base_name = folder_name(raw);
+
+    // Prefer an existing folder already belonging to this phone, lowest suffix first.
+    if let Ok(entries) = fs::read_dir(parent) {
+        let mut existing: Option<(u64, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(n) = suffix_index(&name, &base_name) else {
+                continue;
+            };
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+                && matches!(read_info(&path), Ok(Some(info)) if info.phone.serial == serial)
+                && existing.as_ref().is_none_or(|(best, _)| n < *best)
+            {
+                existing = Some((n, path));
+            }
+        }
+        if let Some((_, path)) = existing {
+            return Ok(path);
+        }
+    }
+
+    for n in 1..=999u64 {
+        let name = if n == 1 {
+            base_name.clone()
+        } else {
+            format!("{base_name} {n}")
+        };
+        let candidate = parent.join(name);
+        let is_file_or_link = fs::symlink_metadata(&candidate).is_ok_and(|m| !m.is_dir());
+        if !is_file_or_link && matches!(read_info(&candidate), Ok(None)) {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "could not find a free backup folder under {}. Choose another folder",
+        parent.display()
+    )
+}
+
 /// Reads `moota.json` from a backup folder. Returns `Ok(None)` when the folder has none yet.
 pub fn read_info(folder: &Path) -> Result<Option<BackupInfo>> {
     let path = folder.join(INFO_FILE);
@@ -1806,5 +1906,88 @@ mod tests {
         assert!(part.exists());
         assert!(!dir.path().join("Files/Internal storage/note.txt").exists());
         assert!(read_catalog(&dir.path().join(CATALOG)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn free_space_uses_nearest_existing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("one").join("two").join("three");
+        assert!(!nested.exists());
+        let space = free_space(&nested).unwrap();
+        assert!(space > 0);
+        assert!(!dir.path().join("one").exists());
+    }
+
+    #[test]
+    fn suggest_folder_reuses_own_skips_other_and_damaged_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Moota");
+
+        // Parent does not exist yet: returns <parent>/<safe model> and creates nothing.
+        let safe = suggest_folder(&parent, "SER1", Some("Pixel:8?/Pro")).unwrap();
+        assert_eq!(safe, parent.join("Pixel%3A8%3F Pro"));
+        assert!(!parent.exists());
+
+        // Missing model falls back to serial; reserved Windows name is escaped.
+        let reserved = suggest_folder(&parent, "CON", None).unwrap();
+        assert_eq!(reserved, parent.join("%43ON"));
+        assert!(!parent.exists());
+
+        fs::create_dir_all(&parent).unwrap();
+        let write_owner = |name: &str, serial: &str| {
+            let folder = parent.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let info = BackupInfo {
+                format_version: FORMAT_VERSION,
+                phone: Phone {
+                    serial: serial.into(),
+                    model: Some("Pixel 8".into()),
+                },
+                backups: vec![],
+            };
+            write_json_atomic(&folder.join(INFO_FILE), &info).unwrap();
+            folder
+        };
+
+        // Another phone holds "Pixel 8", damaged json holds "Pixel 8 2", so "Pixel 8 3" is picked.
+        write_owner("Pixel 8", "OTHER");
+        let damaged = parent.join("Pixel 8 2");
+        fs::create_dir_all(&damaged).unwrap();
+        fs::write(damaged.join(INFO_FILE), b"{damaged").unwrap();
+        let picked = suggest_folder(&parent, "MINE", Some("Pixel 8")).unwrap();
+        assert_eq!(picked, parent.join("Pixel 8 3"));
+        assert!(!picked.exists());
+
+        // An existing folder for this phone wins even when an earlier slot is free.
+        let mine = write_owner("Pixel 8 4", "MINE");
+        assert_eq!(
+            suggest_folder(&parent, "MINE", Some("Pixel 8")).unwrap(),
+            mine
+        );
+
+        let clean = tempfile::tempdir().unwrap();
+        let clean_parent = clean.path().join("Moota");
+        let own = clean_parent.join("Pixel 8 2");
+        fs::create_dir_all(&own).unwrap();
+        let info = BackupInfo {
+            format_version: FORMAT_VERSION,
+            phone: Phone {
+                serial: "MINE".into(),
+                model: Some("Pixel 8".into()),
+            },
+            backups: vec![],
+        };
+        write_json_atomic(&own.join(INFO_FILE), &info).unwrap();
+        assert_eq!(
+            suggest_folder(&clean_parent, "MINE", Some("Pixel 8")).unwrap(),
+            own
+        );
+        assert!(!clean_parent.join("Pixel 8").exists());
+
+        // When parent is a file, fail promptly instead of looping.
+        let file_parent = dir.path().join("not-a-folder");
+        fs::write(&file_parent, b"file").unwrap();
+        let err = suggest_folder(&file_parent, "MINE", Some("Pixel 8")).unwrap_err();
+        assert!(format!("{err:#}").contains("not a folder"));
     }
 }

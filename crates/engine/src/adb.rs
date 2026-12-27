@@ -32,6 +32,23 @@ const DEFAULT_CHECKSUM_SPEED: u64 = 4 * 1024 * 1024;
 pub const MAX_COMMAND: usize = 30_000;
 /// Android's adb daemon refuses any sync path longer than this.
 pub const MAX_PATH: usize = 1024;
+/// Default local port used by the adb server.
+pub const DEFAULT_PORT: u16 = 5037;
+
+/// Parses the adb server port from an optional environment value, falling back to 5037.
+pub fn server_addr_from_env(port_env: Option<&str>) -> SocketAddr {
+    let port = port_env
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_PORT);
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// Returns the local adb server address (`127.0.0.1:5037`, or `ANDROID_ADB_SERVER_PORT`).
+pub fn default_server_addr() -> SocketAddr {
+    let env = std::env::var("ANDROID_ADB_SERVER_PORT").ok();
+    server_addr_from_env(env.as_deref())
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -794,5 +811,20 @@ mod tests {
         reader.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"abcd");
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn server_addr_parses_valid_port_and_ignores_invalid_values() {
+        let default = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT));
+        assert_eq!(server_addr_from_env(None), default);
+        assert_eq!(server_addr_from_env(Some("")), default);
+        assert_eq!(server_addr_from_env(Some("0")), default);
+        assert_eq!(server_addr_from_env(Some("abc")), default);
+        assert_eq!(server_addr_from_env(Some("-1")), default);
+        assert_eq!(server_addr_from_env(Some("99999")), default);
+        assert_eq!(
+            server_addr_from_env(Some(" 5038 ")),
+            SocketAddr::from(([127, 0, 0, 1], 5038))
+        );
     }
 }

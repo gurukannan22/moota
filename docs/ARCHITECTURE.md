@@ -95,15 +95,23 @@ is young and needs a real iPhone to prove. Do not show it in the app until it ha
 
 All calls live in `app/src/api.ts`, with types that match the Rust ones. Commands return
 `Result<T, AppError>`, where `AppError` is `{ code, message }`: `code` picks the screen,
-`message` is ready to show.
+`message` is ready to show. Error codes: `busy`, `stopped`, `unplugged`, `badInput`, `failed`.
+
+`Destination` is `{ folder, freeBytes, lastBackup }`, where `lastBackup` is the last record in
+that folder's `moota.json`, if there is one. The folder picker uses `tauri-plugin-dialog`, called
+from Rust only (no dialog permissions are granted to the web page).
 
 | Command | Returns |
 | --- | --- |
 | `phone_status` | `noTool`, `noPhone`, `unauthorized`, `offline`, `several` or `ready` with the phone |
-| `download_tool` | Done, with progress events |
-| `scan_phone(serial)` | Kinds with counts and sizes, free space, refused folders |
-| `start_backup(serial, folder, kinds)` | Report |
+| `download_tool` | Done, with `tool-progress` events `{ doneBytes, totalBytes }` |
+| `scan_phone(serial)` | `{ phone, kinds, files, bytes, refused, skipped }` |
+| `start_backup(serial, folder, kinds)` | Report plus `folder` |
 | `stop_job` | Stops safely; the next run carries on |
+| `suggest_folder(serial, model)` | `Destination` under `<home>/Moota/<model>` without creating it |
+| `choose_folder` | Folder path from the system picker, or `null` when cancelled |
+| `check_folder(folder)` | `Destination` for the chosen folder |
+| `stop_and_close` | Stops the running job, waits for it to finish, then closes the app |
 | `list_backups`, `open_backup(folder)` | Backups found, and one backup's contents |
 | `browse(folder, kind, search, page)` | One page of items |
 | `restore(serial, folder, kinds)` | Report |
@@ -112,8 +120,10 @@ All calls live in `app/src/api.ts`, with types that match the Rust ones. Command
 | `open_iphone_backup(folder, password)` | Contents |
 
 Long jobs send a `progress` event at most ten times a second:
-`{ kind, doneFiles, totalFiles, doneBytes, totalBytes, secondsLeft }`. Only one job runs at a time.
-Closing the window during a job asks first, then stops it safely.
+`{ kind, doneFiles, totalFiles, doneBytes, totalBytes, secondsLeft }`. Tool downloads send
+`tool-progress` events: `{ doneBytes, totalBytes }`. Only one job runs at a time. Closing the
+window or quitting during a job holds the close back, emits `close-asked`, and waits for
+`stop_and_close` to stop it safely.
 
 ## Screens
 
