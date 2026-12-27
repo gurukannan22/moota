@@ -544,6 +544,7 @@ mod tests {
     use std::io::Cursor;
     use std::net::TcpListener;
     use std::thread;
+    #[cfg(unix)]
     use std::time::Instant;
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};

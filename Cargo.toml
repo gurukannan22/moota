@@ -7,5 +7,6 @@ members = ["app/src-tauri", "crates/engine", "crates/fake-phone"]
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# Panics must unwind: that is how a failed job frees its slot and reports that it did not finish.
+panic = "unwind"
 strip = true
