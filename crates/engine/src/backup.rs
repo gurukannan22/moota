@@ -18,6 +18,9 @@ const BATCH_BYTES: u64 = 256 * 1024 * 1024;
 // Closes a batch after five seconds so a stop or an unplugged cable loses little
 // work, at the price of one more checksum call.
 const BATCH_TIME: Duration = Duration::from_secs(5);
+const LISTING_PREFIX: &[u8] = b"{ s=$( { { find ";
+const LISTING_SUFFIX: &[u8] =
+    br#" -type f -print0; echo $? >&3; } | xargs -0 -r -s 65536 sh -c 'stat -c "//%s/%Y/%n" "$@"; [ $? -le 1 ] || exit 255' sh >&4; } 3>&1 ); x=$?; } 4>&1; [ "${s:-255}" -gt 1 ] && exit "${s:-255}"; [ "$x" -eq 0 ] || exit 125; exit "$s""#;
 const SPACE_MARGIN: u64 = 512 * 1024 * 1024;
 const CATALOG: &str = "catalog.jsonl";
 const INFO_FILE: &str = "moota.json";
@@ -362,6 +365,23 @@ pub fn read_info(folder: &Path) -> Result<Option<BackupInfo>> {
     Ok(Some(info))
 }
 
+/// Builds the shell command that lists every regular file under `root`.
+///
+/// Names go in batches because a phone with many files can pass the kernel's limit.
+/// `find`'s own status travels on descriptor 3, since a pipeline only gives the last
+/// command's status. `sh` stands between `xargs` and `stat` because toybox's `xargs`
+/// returns 0 when the command it ran was killed; exiting 255 makes `xargs` give up.
+/// So `stat`'s ordinary complaints (status 1) are not in `xargs`' status, and any
+/// other `xargs` status means the listing is not complete.
+fn listing_command(root: &[u8]) -> Vec<u8> {
+    let mut command = LISTING_PREFIX.to_vec();
+    command.extend(quote(root));
+    // No path from find contains "//", so it marks the start of each record safely,
+    // even if a file name holds a line break.
+    command.extend(LISTING_SUFFIX);
+    command
+}
+
 pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
     let mut scan = Scan {
         roots: find_roots(server, serial)?,
@@ -370,11 +390,7 @@ pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
     for (index, root) in scan.roots.iter().enumerate() {
         server.check_stopped()?;
         let is_sd = index > 0;
-        let mut command = b"find ".to_vec();
-        command.extend(quote(&root.path));
-        // No path from find contains "//", so it marks the start of each record safely,
-        // even if a file name holds a line break.
-        command.extend(b" -type f -exec stat -c '//%s/%Y/%n' {} +");
+        let command = listing_command(&root.path);
         let out = server.shell(serial, &command, server.command_quiet_limit())?;
         let complaints = String::from_utf8_lossy(&out.stderr);
         let complaints: Vec<_> = complaints
@@ -2315,5 +2331,213 @@ mod tests {
         assert!(counts.contains(&1), "expected 1 in {counts:?}");
         assert!(counts.contains(&2), "expected 2 in {counts:?}");
         assert!(counts.contains(&3), "expected 3 in {counts:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod listing_command_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+
+    fn write_tool(bin: &Path, name: &str, body: &str) {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    fn write_stat(bin: &Path, log: Option<&Path>, extra: &str) {
+        let mut body = String::from("shift 2\n");
+        if let Some(log) = log {
+            let quoted = String::from_utf8(quote(log.as_os_str().as_bytes())).unwrap();
+            body.push_str(&format!("printf 'batch\\n' >> {quoted}\n"));
+        }
+        body.push_str("for f in \"$@\"; do\n  printf '//3/17/%s\\n' \"$f\"\ndone\n");
+        body.push_str(extra);
+        write_tool(bin, "stat", &body);
+    }
+
+    fn run_listing(root: &Path, bin: &Path) -> Output {
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path_env = std::env::join_paths(
+            std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
+        )
+        .unwrap();
+        let cmd = OsString::from_vec(listing_command(root.as_os_str().as_bytes()));
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .env("PATH", path_env)
+            .output()
+            .unwrap()
+    }
+
+    fn parsed_paths(stdout: &[u8], root: &Path) -> Vec<Vec<u8>> {
+        let root = Root {
+            path: root.as_os_str().as_bytes().to_vec(),
+            label: "Internal storage".into(),
+        };
+        let mut files = Vec::new();
+        parse_listing(stdout, &root, &mut files).unwrap();
+        for file in &files {
+            assert_eq!((file.size, file.modified), (3, 17));
+        }
+        files.into_iter().map(|f| f.path).collect()
+    }
+
+    #[test]
+    fn handles_awkward_names_and_root_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dir's name");
+        let bin = tempfile::tempdir().unwrap();
+        fs::create_dir_all(&root).unwrap();
+        write_stat(bin.path(), None, "");
+
+        let names = [
+            "line1\nline2.txt",
+            "it's \"quoted\".txt",
+            "with space.txt",
+            "-dash.txt",
+            "$HOME.txt",
+            "back\\slash.txt",
+        ];
+        let mut expected = HashSet::new();
+        for name in names {
+            let path = root.join(name);
+            fs::write(&path, b"abc").unwrap();
+            expected.insert(path.as_os_str().as_bytes().to_vec());
+        }
+
+        let out = run_listing(&root, bin.path());
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let got = parsed_paths(&out.stdout, &root);
+        assert_eq!(got.len(), expected.len());
+        let got_set: HashSet<Vec<u8>> = got.into_iter().collect();
+        assert_eq!(got_set, expected);
+    }
+
+    #[test]
+    fn splits_many_long_names_into_multiple_batches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let log_dir = tempfile::tempdir().unwrap();
+        let log = log_dir.path().join("batches.log");
+        write_stat(bin.path(), Some(&log), "");
+
+        let pad = "a".repeat(80);
+        let mut expected = HashSet::new();
+        for i in 0..3_000 {
+            let path = tmp.path().join(format!("long_name_{i:04}_{pad}.txt"));
+            fs::write(&path, b"abc").unwrap();
+            expected.insert(path.as_os_str().as_bytes().to_vec());
+        }
+
+        let out = run_listing(tmp.path(), bin.path());
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let batches = fs::read_to_string(&log).unwrap().lines().count();
+        assert!(batches > 1, "expected multiple batches, got {batches}");
+        let got = parsed_paths(&out.stdout, tmp.path());
+        assert_eq!(got.len(), expected.len());
+        let got_set: HashSet<Vec<u8>> = got.into_iter().collect();
+        assert_eq!(got_set, expected);
+    }
+
+    #[test]
+    fn handles_empty_and_missing_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let log = bin.path().join("stat.log");
+        write_stat(bin.path(), Some(&log), "");
+
+        let empty = run_listing(tmp.path(), bin.path());
+        assert_eq!(empty.status.code(), Some(0));
+        assert!(empty.stdout.is_empty());
+        assert!(empty.stderr.is_empty());
+        assert!(!log.exists(), "stat must not run for an empty folder");
+
+        let missing = run_listing(&tmp.path().join("does-not-exist"), bin.path());
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(missing.stdout.is_empty());
+        assert!(!missing.stderr.is_empty());
+        assert!(!log.exists());
+    }
+
+    #[test]
+    fn stat_status_one_keeps_records_and_complaint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("one.txt");
+        fs::write(&file, b"abc").unwrap();
+        write_stat(bin.path(), None, "printf 'stat: refused\\n' >&2\nexit 1");
+
+        let out = run_listing(tmp.path(), bin.path());
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "stat: refused\n");
+        assert_eq!(
+            parsed_paths(&out.stdout, tmp.path()),
+            vec![file.as_os_str().as_bytes().to_vec()]
+        );
+    }
+
+    #[test]
+    fn killed_stat_reports_status_above_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("one.txt"), b"abc").unwrap();
+        write_stat(bin.path(), None, "kill -9 $$");
+
+        let out = run_listing(tmp.path(), bin.path());
+        assert!(
+            matches!(out.status.code(), Some(code) if code > 1),
+            "status: {:?}",
+            out.status
+        );
+    }
+
+    #[test]
+    fn failing_find_reports_status_above_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        write_stat(bin.path(), None, "");
+
+        for ending in ["kill -9 $$", "exit 3"] {
+            write_tool(
+                bin.path(),
+                "find",
+                &format!("printf '%s\\0' '/fake/one'\n{ending}"),
+            );
+            let out = run_listing(tmp.path(), bin.path());
+            assert!(
+                matches!(out.status.code(), Some(code) if code > 1),
+                "ending {ending} gave status {:?}",
+                out.status
+            );
+            assert_eq!(out.stdout, b"//3/17//fake/one\n");
+        }
+    }
+
+    #[test]
+    fn failing_xargs_reports_status_above_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("one.txt"), b"abc").unwrap();
+        write_stat(bin.path(), None, "");
+
+        for ending in ["exit 1", "kill -9 $$", "exit 127"] {
+            write_tool(bin.path(), "xargs", &format!("cat >/dev/null\n{ending}"));
+            let out = run_listing(tmp.path(), bin.path());
+            assert!(
+                matches!(out.status.code(), Some(code) if code > 1),
+                "ending {ending} gave status {:?}",
+                out.status
+            );
+            assert!(out.stdout.is_empty());
+        }
     }
 }
