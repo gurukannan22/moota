@@ -85,7 +85,10 @@ pub struct Progress {
 }
 
 pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
-    let mut scan = Scan { roots: find_roots(server, serial)?, ..Scan::default() };
+    let mut scan = Scan {
+        roots: find_roots(server, serial)?,
+        ..Scan::default()
+    };
     for (index, root) in scan.roots.iter().enumerate() {
         let is_sd = index > 0;
         let mut command = b"find ".to_vec();
@@ -95,7 +98,11 @@ pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
         command.extend(b" -type f -exec stat -c '//%s/%Y/%n' {} +");
         let out = server.shell(serial, &command, server.command_quiet_limit())?;
         let complaints = String::from_utf8_lossy(&out.stderr);
-        let complaints: Vec<_> = complaints.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let complaints: Vec<_> = complaints
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         // Check status before parsing so a killed SD card's half record skips only that card.
         if out.status > 1 {
             let reason = status_reason(out.status, &complaints);
@@ -103,7 +110,10 @@ pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
                 scan.skipped.push(skipped_root(root, &reason));
                 continue;
             }
-            bail!("the phone could not finish listing {} ({reason})", as_text(&root.path));
+            bail!(
+                "the phone could not finish listing {} ({reason})",
+                as_text(&root.path)
+            );
         }
         let before = scan.files.len();
         parse_listing(&out.stdout, root, &mut scan.files)?;
@@ -113,9 +123,13 @@ pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
                 scan.skipped.push(skipped_root(root, &reason));
                 continue;
             }
-            bail!("the phone could not finish listing {} ({reason})", as_text(&root.path));
+            bail!(
+                "the phone could not finish listing {} ({reason})",
+                as_text(&root.path)
+            );
         }
-        scan.refused.extend(complaints.into_iter().map(String::from));
+        scan.refused
+            .extend(complaints.into_iter().map(String::from));
     }
     Ok(scan)
 }
@@ -147,15 +161,25 @@ fn listing_failure(status: u8, files_found: usize, complaints: &[&str]) -> Optio
 }
 
 fn find_roots(server: &Server, serial: &str) -> Result<Vec<Root>> {
-    let out = server.shell(serial, b"readlink -f /sdcard; ls -1 /storage", server.command_quiet_limit())?;
+    let out = server.shell(
+        serial,
+        b"readlink -f /sdcard; ls -1 /storage",
+        server.command_quiet_limit(),
+    )?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut lines = text.lines();
     let internal = lines.next().unwrap_or("").trim();
     if !internal.starts_with('/') {
         bail!("could not find the phone's storage; unlock the phone and try again");
     }
-    let mut roots = vec![Root { path: internal.into(), label: "Internal storage".into() }];
-    for name in lines.map(str::trim).filter(|n| !n.is_empty() && *n != "emulated" && *n != "self") {
+    let mut roots = vec![Root {
+        path: internal.into(),
+        label: "Internal storage".into(),
+    }];
+    for name in lines
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != "emulated" && *n != "self")
+    {
         roots.push(Root {
             path: format!("/storage/{name}").into_bytes(),
             label: format!("SD card {name}"),
@@ -169,12 +193,24 @@ fn parse_listing(listing: &[u8], root: &Root, files: &mut Vec<PhoneFile>) -> Res
         return Ok(());
     }
     let mut starts: Vec<usize> = vec![0];
-    starts.extend(listing.windows(3).enumerate().filter(|(_, w)| *w == b"\n//").map(|(i, _)| i + 1));
+    starts.extend(
+        listing
+            .windows(3)
+            .enumerate()
+            .filter(|(_, w)| *w == b"\n//")
+            .map(|(i, _)| i + 1),
+    );
     for (i, &start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(listing.len());
-        let record = listing[start..end].strip_suffix(b"\n").unwrap_or(&listing[start..end]);
-        let file = parse_record(record, root)
-            .with_context(|| format!("the phone sent a line that makes no sense: {}", as_text(record)))?;
+        let record = listing[start..end]
+            .strip_suffix(b"\n")
+            .unwrap_or(&listing[start..end]);
+        let file = parse_record(record, root).with_context(|| {
+            format!(
+                "the phone sent a line that makes no sense: {}",
+                as_text(record)
+            )
+        })?;
         files.push(file);
     }
     Ok(())
@@ -187,7 +223,12 @@ fn parse_record(record: &[u8], root: &Root) -> Option<PhoneFile> {
     let path = parts.next()?.to_vec();
     let inside = path.strip_prefix(root.path.as_slice())?;
     let relative = format!("{}{}", root.label, as_text(inside));
-    Some(PhoneFile { path, size, modified, relative })
+    Some(PhoneFile {
+        path,
+        size,
+        modified,
+        relative,
+    })
 }
 
 /// Copies everything in `scan` into `folder`. Files already copied and unchanged are left alone.
@@ -273,13 +314,19 @@ impl<'a> Job<'a> {
         for entry in known.values() {
             taken.add(&entry.local);
         }
-        let mut catalog = OpenOptions::new().create(true).append(true).open(folder.join(CATALOG))?;
+        let mut catalog = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(folder.join(CATALOG))?;
         // Ends a line that a crash may have cut short, so the next entry starts clean.
         catalog.write_all(b"\n")?;
         let unfinished = folder.join("Unfinished");
         fs::create_dir_all(&unfinished)?;
         remove_leftover_parts(&unfinished)?;
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .to_string();
         Ok(Job {
             server,
             serial,
@@ -294,16 +341,30 @@ impl<'a> Job<'a> {
         })
     }
 
-    fn copy_all(&mut self, scan: &Scan, report: &mut Report, progress: &mut dyn FnMut(&Progress)) -> Result<()> {
+    fn copy_all(
+        &mut self,
+        scan: &Scan,
+        report: &mut Report,
+        progress: &mut dyn FnMut(&Progress),
+    ) -> Result<()> {
         let todo: Vec<&PhoneFile> = scan.files.iter().filter(|f| !self.is_copied(f)).collect();
         report.already_had = scan.files.len() - todo.len();
         let total_bytes: u64 = todo.iter().map(|f| f.size).sum();
         let free = fs4::available_space(self.folder)?;
         if total_bytes.saturating_add(SPACE_MARGIN) > free {
-            bail!("not enough space: the backup needs {} and {} is free", human(total_bytes + SPACE_MARGIN), human(free));
+            bail!(
+                "not enough space: the backup needs {} and {} is free",
+                human(total_bytes + SPACE_MARGIN),
+                human(free)
+            );
         }
 
-        let mut state = Progress { done_files: 0, total_files: todo.len(), done_bytes: 0, total_bytes };
+        let mut state = Progress {
+            done_files: 0,
+            total_files: todo.len(),
+            done_bytes: 0,
+            total_bytes,
+        };
         let mut rest = todo.as_slice();
         while !rest.is_empty() {
             let (batch, later) = rest.split_at(batch_len(rest));
@@ -325,7 +386,8 @@ impl<'a> Job<'a> {
         self.known.get(&catalog_key(&file.path)).is_some_and(|e| {
             e.size == file.size
                 && e.modified == file.modified
-                && fs::metadata(self.files_path(&e.local)).is_ok_and(|m| m.is_file() && m.len() == e.size)
+                && fs::metadata(self.files_path(&e.local))
+                    .is_ok_and(|m| m.is_file() && m.len() == e.size)
         })
     }
 
@@ -358,11 +420,19 @@ impl<'a> Job<'a> {
             }
             let (part, out) = self.create_part()?;
             match self.fetch(file, out, state, progress, may_retry) {
-                Ok((sha256, size)) => pending.push(Pending { file, part, sha256, size }),
+                Ok((sha256, size)) => pending.push(Pending {
+                    file,
+                    part,
+                    sha256,
+                    size,
+                }),
                 Err(Error::Refused(reason)) => {
                     self.sync = None;
                     let _ = self.delete_part(&part);
-                    report.failed.push(Problem { path: as_text(&file.path), reason });
+                    report.failed.push(Problem {
+                        path: as_text(&file.path),
+                        reason,
+                    });
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -399,7 +469,10 @@ impl<'a> Job<'a> {
                         Some(_) => "it kept changing while it was being copied",
                         None => "the phone could not read it back for checking",
                     };
-                    report.failed.push(Problem { path: as_text(&item.file.path), reason: reason.into() });
+                    report.failed.push(Problem {
+                        path: as_text(&item.file.path),
+                        reason: reason.into(),
+                    });
                 }
             }
         }
@@ -487,11 +560,18 @@ impl<'a> Job<'a> {
                 count += 1;
             }
             command.extend(b"; do sha256sum < \"$f\" || echo unreadable; done");
-            let out = self.server.shell(self.serial, &command, self.server.checksum_quiet_limit(largest))?;
+            let out = self.server.shell(
+                self.serial,
+                &command,
+                self.server.checksum_quiet_limit(largest),
+            )?;
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             let lines: Vec<&str> = text.lines().collect();
             if lines.len() != count {
-                bail!("the phone returned {} checksums for {count} files", lines.len());
+                bail!(
+                    "the phone returned {} checksums for {count} files",
+                    lines.len()
+                );
             }
             sums.extend(lines.iter().map(|line| {
                 let sum = line.split_whitespace().next().unwrap_or("");
@@ -545,7 +625,10 @@ impl<'a> Job<'a> {
                         }
                     }
                 } else {
-                    message = format!("{message} (the previous copy is still at {})", old.display());
+                    message = format!(
+                        "{message} (the previous copy is still at {})",
+                        old.display()
+                    );
                 }
             }
             return Err(err).context(message);
@@ -614,7 +697,8 @@ fn remove_leftover_parts(dir: &Path) -> Result<()> {
         }
         let path = entry.path();
         if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            fs::remove_file(&path).with_context(|| format!("could not remove leftover {}", path.display()))?;
+            fs::remove_file(&path)
+                .with_context(|| format!("could not remove leftover {}", path.display()))?;
         }
     }
     Ok(())
@@ -662,7 +746,10 @@ fn free_older_path(folder: &Path, stamp: &str, local: &str) -> Result<PathBuf> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
             Err(e) => {
                 return Err(e).with_context(|| {
-                    format!("could not check for an older copy at {}", candidate.display())
+                    format!(
+                        "could not check for an older copy at {}",
+                        candidate.display()
+                    )
                 });
             }
         }
@@ -702,7 +789,11 @@ pub fn human(bytes: u64) -> String {
     let mut value = bytes as f64;
     for unit in ["bytes", "KB", "MB"] {
         if value < 1000.0 {
-            return if unit == "bytes" { format!("{bytes} bytes") } else { format!("{value:.1} {unit}") };
+            return if unit == "bytes" {
+                format!("{bytes} bytes")
+            } else {
+                format!("{value:.1} {unit}")
+            };
         }
         value /= 1000.0;
     }
@@ -715,7 +806,10 @@ mod tests {
 
     #[test]
     fn listing_survives_line_breaks_in_names() {
-        let root = Root { path: b"/s/0".to_vec(), label: "Internal storage".into() };
+        let root = Root {
+            path: b"/s/0".to_vec(),
+            label: "Internal storage".into(),
+        };
         let mut files = Vec::new();
         parse_listing(b"//5/100/s/0/a\nb.txt\n//0/-1/s/0/c\n", &root, &mut files).unwrap_err();
         files.clear();
@@ -749,11 +843,18 @@ mod tests {
     fn older_version_path_never_reuses_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let first = free_older_path(dir.path(), "100", "Internal storage/a.txt").unwrap();
-        assert_eq!(first, dir.path().join("Older versions/100/Internal storage/a.txt"));
+        assert_eq!(
+            first,
+            dir.path().join("Older versions/100/Internal storage/a.txt")
+        );
         fs::create_dir_all(first.parent().unwrap()).unwrap();
         fs::write(&first, b"v1").unwrap();
         let second = free_older_path(dir.path(), "100", "Internal storage/a.txt").unwrap();
-        assert_eq!(second, dir.path().join("Older versions/100 (2)/Internal storage/a.txt"));
+        assert_eq!(
+            second,
+            dir.path()
+                .join("Older versions/100 (2)/Internal storage/a.txt")
+        );
     }
 
     #[test]
@@ -810,17 +911,37 @@ mod tests {
         let part1 = dir.path().join("Unfinished/moota-0.part");
         fs::write(&part1, b"one").unwrap();
         job.owned_parts.insert(part1.clone());
-        job.keep(&Pending { file: &file, part: part1, sha256: "a".repeat(64), size: 3 }).unwrap();
+        job.keep(&Pending {
+            file: &file,
+            part: part1,
+            sha256: "a".repeat(64),
+            size: 3,
+        })
+        .unwrap();
 
         let missing = dir.path().join("Unfinished/moota-missing.part");
         let err = job
-            .keep(&Pending { file: &file, part: missing, sha256: "b".repeat(64), size: 3 })
+            .keep(&Pending {
+                file: &file,
+                part: missing,
+                sha256: "b".repeat(64),
+                size: 3,
+            })
             .unwrap_err();
-        assert!(format!("{err:#}").contains("could not save"), "err was: {err:#}");
-        assert_eq!(fs::read(dir.path().join("Files/Internal storage/note.txt")).unwrap(), b"one");
+        assert!(
+            format!("{err:#}").contains("could not save"),
+            "err was: {err:#}"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("Files/Internal storage/note.txt")).unwrap(),
+            b"one"
+        );
         let entries = read_catalog(&dir.path().join(CATALOG)).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries.get("/storage/emulated/0/note.txt").unwrap().sha256, "a".repeat(64));
+        assert_eq!(
+            entries.get("/storage/emulated/0/note.txt").unwrap().sha256,
+            "a".repeat(64)
+        );
         let older = dir.path().join("Older versions");
         assert!(!older.join(&job.stamp).exists());
         assert!(fs::read_dir(&older).map_or(true, |mut r| r.next().is_none()));
@@ -828,18 +949,29 @@ mod tests {
         let part2 = dir.path().join("Unfinished/moota-1.part");
         fs::write(&part2, b"two").unwrap();
         job.owned_parts.insert(part2.clone());
-        job.keep(&Pending { file: &file, part: part2, sha256: "b".repeat(64), size: 3 }).unwrap();
-        assert_eq!(fs::read(dir.path().join("Files/Internal storage/note.txt")).unwrap(), b"two");
+        job.keep(&Pending {
+            file: &file,
+            part: part2,
+            sha256: "b".repeat(64),
+            size: 3,
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("Files/Internal storage/note.txt")).unwrap(),
+            b"two"
+        );
         let old_copy = older.join(&job.stamp).join("Internal storage/note.txt");
         assert_eq!(fs::read(old_copy).unwrap(), b"one");
     }
 
     #[test]
     fn local_path_too_long_matches_only_invalid_filename() {
-        let too_long = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::InvalidFilename))
-            .context("could not save file");
-        let denied = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-            .context("could not save file");
+        let too_long =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::InvalidFilename))
+                .context("could not save file");
+        let denied =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .context("could not save file");
         let full = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
             .context("could not save file");
         assert!(is_local_path_too_long(&too_long));

@@ -137,7 +137,12 @@ impl FakePhone {
 
     fn put_aliased(&self, phone_path: &[u8], disk_rel: &str, data: &[u8], modified: u64) {
         let alias_phone = format!("/storage/{disk_rel}").into_bytes();
-        self.shared.faults.lock().expect("lock").aliases.push((phone_path.to_vec(), alias_phone.clone()));
+        self.shared
+            .faults
+            .lock()
+            .expect("lock")
+            .aliases
+            .push((phone_path.to_vec(), alias_phone.clone()));
         let disk = self.map_to_disk(&alias_phone);
         write_disk_file(&disk, data, modified);
     }
@@ -155,20 +160,37 @@ impl FakePhone {
     }
 
     fn set_stall_halfway(&self, phone_path: Option<&[u8]>) {
-        self.shared.stall_release.store(phone_path.is_none(), Ordering::SeqCst);
+        self.shared
+            .stall_release
+            .store(phone_path.is_none(), Ordering::SeqCst);
         self.shared.faults.lock().expect("lock").stall_halfway = phone_path.map(|p| p.to_vec());
     }
 
     fn set_corrupt_once(&self, phone_path: &[u8]) {
-        self.shared.faults.lock().expect("lock").corrupt_once.insert(phone_path.to_vec());
+        self.shared
+            .faults
+            .lock()
+            .expect("lock")
+            .corrupt_once
+            .insert(phone_path.to_vec());
     }
 
     fn set_corrupt_always(&self, phone_path: &[u8]) {
-        self.shared.faults.lock().expect("lock").corrupt_always.insert(phone_path.to_vec());
+        self.shared
+            .faults
+            .lock()
+            .expect("lock")
+            .corrupt_always
+            .insert(phone_path.to_vec());
     }
 
     fn refuse_recv(&self, phone_path: &[u8], reason: &str) {
-        self.shared.faults.lock().expect("lock").refuse_recv.insert(phone_path.to_vec(), reason.to_string());
+        self.shared
+            .faults
+            .lock()
+            .expect("lock")
+            .refuse_recv
+            .insert(phone_path.to_vec(), reason.to_string());
     }
 
     fn set_cut_find(&self, root: &[u8], cut: bool) {
@@ -187,27 +209,53 @@ impl FakePhone {
         } else {
             faults.silent_find_root.remove(root);
         }
-        self.shared.silent_find_release.store(faults.silent_find_root.is_empty(), Ordering::SeqCst);
+        self.shared
+            .silent_find_release
+            .store(faults.silent_find_root.is_empty(), Ordering::SeqCst);
     }
 
     fn set_checksum_delay(&self, delay: Option<Duration>) {
         let mut faults = self.shared.faults.lock().expect("lock");
-        self.shared.checksum_delay_release.store(delay.is_none(), Ordering::SeqCst);
+        self.shared
+            .checksum_delay_release
+            .store(delay.is_none(), Ordering::SeqCst);
         faults.checksum_delay = delay;
     }
 
     fn set_find_status(&self, root: &[u8], status: u8, stderr: &[u8]) {
-        let ov = FindOverride { status, stderr: stderr.to_vec(), truncate_stdout: false };
-        self.shared.faults.lock().expect("lock").find_status.insert(root.to_vec(), ov);
+        let ov = FindOverride {
+            status,
+            stderr: stderr.to_vec(),
+            truncate_stdout: false,
+        };
+        self.shared
+            .faults
+            .lock()
+            .expect("lock")
+            .find_status
+            .insert(root.to_vec(), ov);
     }
 
     fn set_find_status_truncated(&self, root: &[u8], status: u8, stderr: &[u8]) {
-        let ov = FindOverride { status, stderr: stderr.to_vec(), truncate_stdout: true };
-        self.shared.faults.lock().expect("lock").find_status.insert(root.to_vec(), ov);
+        let ov = FindOverride {
+            status,
+            stderr: stderr.to_vec(),
+            truncate_stdout: true,
+        };
+        self.shared
+            .faults
+            .lock()
+            .expect("lock")
+            .find_status
+            .insert(root.to_vec(), ov);
     }
 
     fn set_transport_fail_after(&self, count: Option<usize>) {
-        self.shared.faults.lock().expect("lock").transport_fail_after = count;
+        self.shared
+            .faults
+            .lock()
+            .expect("lock")
+            .transport_fail_after = count;
     }
 
     fn map_to_disk(&self, input: &[u8]) -> Vec<u8> {
@@ -220,8 +268,12 @@ impl Drop for FakePhone {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.stall_release.store(true, Ordering::SeqCst);
-        self.shared.silent_find_release.store(true, Ordering::SeqCst);
-        self.shared.checksum_delay_release.store(true, Ordering::SeqCst);
+        self.shared
+            .silent_find_release
+            .store(true, Ordering::SeqCst);
+        self.shared
+            .checksum_delay_release
+            .store(true, Ordering::SeqCst);
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
@@ -236,7 +288,8 @@ fn write_disk_file(disk_path: &[u8], data: &[u8], modified: u64) {
     }
     let mut file = File::create(&path).expect("create file");
     file.write_all(data).expect("write file");
-    file.set_modified(UNIX_EPOCH + Duration::from_secs(modified)).expect("set mtime");
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(modified))
+        .expect("set mtime");
 }
 
 fn create_shims(shim_dir: &Path, internal_disk: &Path) -> OsString {
@@ -263,15 +316,24 @@ fn create_shims(shim_dir: &Path, internal_disk: &Path) -> OsString {
         )
     } else {
         let real_stat = find_in_path("stat", &orig_path, shim_dir).expect("real stat");
-        format!("#!/bin/sh\nexec {} \"$@\"\n", sh_quote(real_stat.as_os_str().as_bytes()))
+        format!(
+            "#!/bin/sh\nexec {} \"$@\"\n",
+            sh_quote(real_stat.as_os_str().as_bytes())
+        )
     };
     write_executable(&shim_dir.join("stat"), &stat_script);
 
     let sha_script = if let Some(real_sha) = find_in_path("sha256sum", &orig_path, shim_dir) {
-        format!("#!/bin/sh\nexec {} \"$@\"\n", sh_quote(real_sha.as_os_str().as_bytes()))
+        format!(
+            "#!/bin/sh\nexec {} \"$@\"\n",
+            sh_quote(real_sha.as_os_str().as_bytes())
+        )
     } else {
         let real_shasum = find_in_path("shasum", &orig_path, shim_dir).expect("real shasum");
-        format!("#!/bin/sh\nexec {} -a 256 \"$@\"\n", sh_quote(real_shasum.as_os_str().as_bytes()))
+        format!(
+            "#!/bin/sh\nexec {} -a 256 \"$@\"\n",
+            sh_quote(real_shasum.as_os_str().as_bytes())
+        )
     };
     write_executable(&shim_dir.join("sha256sum"), &sha_script);
 
@@ -284,11 +346,16 @@ fn create_shims(shim_dir: &Path, internal_disk: &Path) -> OsString {
 fn find_in_path(name: &str, orig_path: &OsStr, skip_dir: &Path) -> Option<PathBuf> {
     let skip = fs::canonicalize(skip_dir).ok();
     for dir in std::env::split_paths(orig_path) {
-        if skip.as_ref().is_some_and(|s| fs::canonicalize(&dir).ok().as_ref() == Some(s)) {
+        if skip
+            .as_ref()
+            .is_some_and(|s| fs::canonicalize(&dir).ok().as_ref() == Some(s))
+        {
             continue;
         }
         let candidate = dir.join(name);
-        if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        if fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        {
             return Some(candidate);
         }
     }
@@ -319,12 +386,18 @@ fn replace_all_pairs(input: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     if pairs.is_empty() {
         return input.to_vec();
     }
-    let mut sorted: Vec<(&[u8], &[u8])> = pairs.iter().map(|(a, b)| (a.as_slice(), b.as_slice())).collect();
+    let mut sorted: Vec<(&[u8], &[u8])> = pairs
+        .iter()
+        .map(|(a, b)| (a.as_slice(), b.as_slice()))
+        .collect();
     sorted.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        if let Some(&(from, to)) = sorted.iter().find(|&&(from, _)| !from.is_empty() && input[i..].starts_with(from)) {
+        if let Some(&(from, to)) = sorted
+            .iter()
+            .find(|&&(from, _)| !from.is_empty() && input[i..].starts_with(from))
+        {
             out.extend_from_slice(to);
             i += from.len();
         } else {
@@ -360,7 +433,10 @@ fn map_to_disk(input: &[u8], disk_storage: &[u8], aliases: &[(Vec<u8>, Vec<u8>)]
 
 fn map_to_phone(input: &[u8], disk_storage: &[u8], aliases: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let unmapped = replace_bytes(input, disk_storage, PHONE_STORAGE);
-    let reversed: Vec<(Vec<u8>, Vec<u8>)> = aliases.iter().map(|(p, d)| (d.clone(), p.clone())).collect();
+    let reversed: Vec<(Vec<u8>, Vec<u8>)> = aliases
+        .iter()
+        .map(|(p, d)| (d.clone(), p.clone()))
+        .collect();
     replace_all_pairs(&unmapped, &reversed)
 }
 
@@ -373,7 +449,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         return Ok(());
     };
     if req == b"host:devices-l" {
-        let body = format!("{SERIAL}\tdevice usb:1-1 product:fake model:Test_Phone device:fake transport_id:1\n");
+        let body = format!(
+            "{SERIAL}\tdevice usb:1-1 product:fake model:Test_Phone device:fake transport_id:1\n"
+        );
         stream.write_all(b"OKAY")?;
         write_hex_block(&mut stream, body.as_bytes())?;
         return stream.flush();
@@ -407,7 +485,10 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
 
 fn check_transport(shared: &Shared, serial: &[u8]) -> Option<String> {
     if serial != SERIAL.as_bytes() {
-        return Some(format!("device '{}' not found", String::from_utf8_lossy(serial)));
+        return Some(format!(
+            "device '{}' not found",
+            String::from_utf8_lossy(serial)
+        ));
     }
     let mut faults = shared.faults.lock().expect("lock");
     match faults.transport_fail_after {
@@ -439,7 +520,11 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
             ),
             None => (false, false, None),
         };
-        let delay = if is_checksum_command(command) { faults.checksum_delay } else { None };
+        let delay = if is_checksum_command(command) {
+            faults.checksum_delay
+        } else {
+            None
+        };
         (cut, silent, delay, ov)
     };
 
@@ -469,10 +554,18 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
 
     let (out_bytes, status, final_stderr) = match override_status {
         Some(ov) => {
-            let bytes = if ov.truncate_stdout { &stdout[..stdout.len() / 2] } else { stdout.as_slice() };
+            let bytes = if ov.truncate_stdout {
+                &stdout[..stdout.len() / 2]
+            } else {
+                stdout.as_slice()
+            };
             (bytes, ov.status, ov.stderr)
         }
-        None => (stdout.as_slice(), output.status.code().unwrap_or(1) as u8, stderr),
+        None => (
+            stdout.as_slice(),
+            output.status.code().unwrap_or(1) as u8,
+            stderr,
+        ),
     };
     if !out_bytes.is_empty() {
         send_shell_packet(stream, 1, out_bytes)?;
@@ -498,7 +591,12 @@ fn handle_sync(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
         let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
         // Real adbd rejects long RECV paths and closes without reading the path bytes.
         if &head[..4] == b"RECV" && len > adb::MAX_PATH {
-            shared.faults.lock().expect("lock").recv_log.push(vec![b'?'; len.min(adb::MAX_PATH + 1)]);
+            shared
+                .faults
+                .lock()
+                .expect("lock")
+                .recv_log
+                .push(vec![b'?'; len.min(adb::MAX_PATH + 1)]);
             send_sync_packet(stream, b"FAIL", b"path too long")?;
             return stream.flush();
         }
@@ -518,7 +616,13 @@ fn handle_sync(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
             let stall_halfway = faults.stall_halfway.as_deref() == Some(path.as_slice());
             let once = faults.corrupt_once.remove(&path);
             let always = faults.corrupt_always.contains(&path);
-            (faults.aliases.clone(), refused, drop_halfway, stall_halfway, once || always)
+            (
+                faults.aliases.clone(),
+                refused,
+                drop_halfway,
+                stall_halfway,
+                once || always,
+            )
         };
 
         if let Some(reason) = refused {
@@ -612,7 +716,8 @@ fn wait_bounded(shared: &Shared, release: &AtomicBool, max: Duration) {
 }
 
 fn is_checksum_command(command: &[u8]) -> bool {
-    command.starts_with(b"for f in ") && command.ends_with(b"; do sha256sum < \"$f\" || echo unreadable; done")
+    command.starts_with(b"for f in ")
+        && command.ends_with(b"; do sha256sum < \"$f\" || echo unreadable; done")
 }
 
 /// Extracts the single-quoted root path from `find '<root>' ...`.
@@ -649,7 +754,11 @@ fn walk_files(base: &Path, dir: &Path, found: &mut Vec<(String, Vec<u8>)>) {
         if path.is_dir() {
             walk_files(base, &path, found);
         } else {
-            let rel = path.strip_prefix(base).expect("strip prefix").to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(base)
+                .expect("strip prefix")
+                .to_string_lossy()
+                .replace('\\', "/");
             let data = fs::read(&path).expect("read copied file");
             found.push((rel, data));
         }
@@ -753,12 +862,23 @@ fn a_full_copy_matches_bytes_and_dates() {
     let phone = FakePhone::start();
     let big = pattern_bytes(2 * MAX_CHUNK + 12345);
     phone.put(b"/storage/emulated/0/empty.txt", b"", 1_700_000_001);
-    phone.put(b"/storage/emulated/0/small.txt", b"hello phone", 1_700_000_002);
+    phone.put(
+        b"/storage/emulated/0/small.txt",
+        b"hello phone",
+        1_700_000_002,
+    );
     phone.put(b"/storage/emulated/0/sub/big.bin", &big, 1_700_000_003);
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert_eq!(report.copied, 3);
     assert!(report.failed.is_empty());
@@ -768,13 +888,25 @@ fn a_full_copy_matches_bytes_and_dates() {
         files,
         vec![
             ("Internal storage/empty.txt".to_string(), Vec::new()),
-            ("Internal storage/small.txt".to_string(), b"hello phone".to_vec()),
+            (
+                "Internal storage/small.txt".to_string(),
+                b"hello phone".to_vec()
+            ),
             ("Internal storage/sub/big.bin".to_string(), big),
         ]
     );
-    assert_eq!(file_mtime_secs(&dest.path().join("Files/Internal storage/empty.txt")), 1_700_000_001);
-    assert_eq!(file_mtime_secs(&dest.path().join("Files/Internal storage/small.txt")), 1_700_000_002);
-    assert_eq!(file_mtime_secs(&dest.path().join("Files/Internal storage/sub/big.bin")), 1_700_000_003);
+    assert_eq!(
+        file_mtime_secs(&dest.path().join("Files/Internal storage/empty.txt")),
+        1_700_000_001
+    );
+    assert_eq!(
+        file_mtime_secs(&dest.path().join("Files/Internal storage/small.txt")),
+        1_700_000_002
+    );
+    assert_eq!(
+        file_mtime_secs(&dest.path().join("Files/Internal storage/sub/big.bin")),
+        1_700_000_003
+    );
 }
 
 #[test]
@@ -785,12 +917,26 @@ fn b_second_run_copies_nothing_and_sends_no_recv() {
 
     let dest = TempDir::new().unwrap();
     let scan1 = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report1 = backup::run(&phone.server(), phone.serial(), &scan1, dest.path(), &mut |_| {}).unwrap();
+    let report1 = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan1,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert_eq!(report1.copied, 2);
 
     phone.clear_recv_log();
     let scan2 = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report2 = backup::run(&phone.server(), phone.serial(), &scan2, dest.path(), &mut |_| {}).unwrap();
+    let report2 = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan2,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert_eq!(report2.copied, 0);
     assert_eq!(report2.already_had, 2);
     assert!(phone.recv_log().is_empty());
@@ -801,19 +947,55 @@ fn c_changed_file_keeps_all_older_versions() {
     let phone = FakePhone::start();
     let dest = TempDir::new().unwrap();
 
-    phone.put(b"/storage/emulated/0/note.txt", b"version one", 1_700_000_001);
+    phone.put(
+        b"/storage/emulated/0/note.txt",
+        b"version one",
+        1_700_000_001,
+    );
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
 
-    phone.put(b"/storage/emulated/0/note.txt", b"version two!", 1_700_000_002);
+    phone.put(
+        b"/storage/emulated/0/note.txt",
+        b"version two!",
+        1_700_000_002,
+    );
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
 
-    phone.put(b"/storage/emulated/0/note.txt", b"version three!!", 1_700_000_003);
+    phone.put(
+        b"/storage/emulated/0/note.txt",
+        b"version three!!",
+        1_700_000_003,
+    );
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
 
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/note.txt")).unwrap(), b"version three!!");
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/note.txt")).unwrap(),
+        b"version three!!"
+    );
     let older: Vec<Vec<u8>> = collect_files(&dest.path().join("Older versions"))
         .into_iter()
         .map(|(_, data)| data)
@@ -833,41 +1015,91 @@ fn d_dropped_connection_leaves_no_half_file_and_rerun_finishes() {
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let err = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap_err();
-    assert!(err.chain().any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
+    let err = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(err
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
     assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
     assert!(!dest.path().join("Files/Internal storage/big.bin").exists());
     assert_no_part_files(dest.path());
 
     phone.set_drop_halfway(None);
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert!(report.failed.is_empty());
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/small.bin")).unwrap(), b"small");
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/big.bin")).unwrap(), big);
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/small.bin")).unwrap(),
+        b"small"
+    );
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/big.bin")).unwrap(),
+        big
+    );
 }
 
 #[test]
 fn e_corrupted_transfers_are_retried_or_rejected() {
     let phone = FakePhone::start();
-    phone.put(b"/storage/emulated/0/always_bad.bin", b"always true bytes", 1_700_000_001);
-    phone.put(b"/storage/emulated/0/once_bad.bin", b"once true bytes", 1_700_000_002);
-    phone.put(b"/storage/emulated/0/good.bin", b"good bytes", 1_700_000_003);
+    phone.put(
+        b"/storage/emulated/0/always_bad.bin",
+        b"always true bytes",
+        1_700_000_001,
+    );
+    phone.put(
+        b"/storage/emulated/0/once_bad.bin",
+        b"once true bytes",
+        1_700_000_002,
+    );
+    phone.put(
+        b"/storage/emulated/0/good.bin",
+        b"good bytes",
+        1_700_000_003,
+    );
     phone.set_corrupt_always(b"/storage/emulated/0/always_bad.bin");
     phone.set_corrupt_once(b"/storage/emulated/0/once_bad.bin");
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].path, "/storage/emulated/0/always_bad.bin");
 
     let catalog = read_catalog_map(dest.path());
     assert!(!catalog.contains_key("/storage/emulated/0/always_bad.bin"));
-    assert!(!dest.path().join("Files/Internal storage/always_bad.bin").exists());
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/once_bad.bin")).unwrap(), b"once true bytes");
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/good.bin")).unwrap(), b"good bytes");
+    assert!(!dest
+        .path()
+        .join("Files/Internal storage/always_bad.bin")
+        .exists());
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/once_bad.bin")).unwrap(),
+        b"once true bytes"
+    );
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/good.bin")).unwrap(),
+        b"good bytes"
+    );
 }
 
 #[test]
@@ -880,15 +1112,31 @@ fn f_refused_file_is_reported_and_others_are_copied() {
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].path, "/storage/emulated/0/secret.txt");
     assert!(report.failed[0].reason.contains("Permission denied"));
 
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/ok1.txt")).unwrap(), b"one");
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/ok2.txt")).unwrap(), b"two");
-    assert!(!dest.path().join("Files/Internal storage/secret.txt").exists());
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/ok1.txt")).unwrap(),
+        b"one"
+    );
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/ok2.txt")).unwrap(),
+        b"two"
+    );
+    assert!(!dest
+        .path()
+        .join("Files/Internal storage/secret.txt")
+        .exists());
 }
 
 #[test]
@@ -896,23 +1144,55 @@ fn g_awkward_and_case_only_names_each_get_their_own_copy() {
     let phone = FakePhone::start();
     let entries: &[(&[u8], &[u8])] = &[
         (&b"/storage/emulated/0/it's.txt"[..], &b"single quote"[..]),
-        (&b"/storage/emulated/0/say \"hi\".txt"[..], &b"double quote"[..]),
-        (&b"/storage/emulated/0/line1\nline2.txt"[..], &b"newline"[..]),
+        (
+            &b"/storage/emulated/0/say \"hi\".txt"[..],
+            &b"double quote"[..],
+        ),
+        (
+            &b"/storage/emulated/0/line1\nline2.txt"[..],
+            &b"newline"[..],
+        ),
         ("/storage/emulated/0/emoji 😀.txt".as_bytes(), &b"emoji"[..]),
-        (&b"/storage/emulated/0/cost $HOME `id`.txt"[..], &b"shell meta"[..]),
+        (
+            &b"/storage/emulated/0/cost $HOME `id`.txt"[..],
+            &b"shell meta"[..],
+        ),
         (&b"/storage/emulated/0/-dash.txt"[..], &b"leading dash"[..]),
-        (&b"/storage/emulated/0/ space.txt"[..], &b"leading space"[..]),
-        (&b"/storage/emulated/0/bad<>:\"\\|?*.txt"[..], &b"windows forbidden"[..]),
+        (
+            &b"/storage/emulated/0/ space.txt"[..],
+            &b"leading space"[..],
+        ),
+        (
+            &b"/storage/emulated/0/bad<>:\"\\|?*.txt"[..],
+            &b"windows forbidden"[..],
+        ),
     ];
     for (i, (path, data)) in entries.iter().enumerate() {
         phone.put(path, data, 1_700_000_010 + i as u64);
     }
-    phone.put_aliased(b"/storage/emulated/0/A.jpg", "emulated/0/__case_upper.jpg", b"UPPER", 1_700_000_100);
-    phone.put_aliased(b"/storage/emulated/0/a.jpg", "emulated/0/__case_lower.jpg", b"lower", 1_700_000_101);
+    phone.put_aliased(
+        b"/storage/emulated/0/A.jpg",
+        "emulated/0/__case_upper.jpg",
+        b"UPPER",
+        1_700_000_100,
+    );
+    phone.put_aliased(
+        b"/storage/emulated/0/a.jpg",
+        "emulated/0/__case_lower.jpg",
+        b"lower",
+        1_700_000_101,
+    );
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert!(report.failed.is_empty());
     assert_eq!(report.copied, entries.len() + 2);
@@ -928,11 +1208,17 @@ fn g_awkward_and_case_only_names_each_get_their_own_copy() {
 
     let mut locals = HashSet::new();
     for (phone_path, data) in expected {
-        let local = catalog.get(&phone_path).unwrap_or_else(|| panic!("missing {phone_path} in catalog"));
+        let local = catalog
+            .get(&phone_path)
+            .unwrap_or_else(|| panic!("missing {phone_path} in catalog"));
         assert!(locals.insert(local.clone()), "duplicate local path {local}");
         let mut target = dest.path().join("Files");
         target.extend(local.split('/'));
-        assert_eq!(fs::read(&target).unwrap(), data, "mismatch for {phone_path}");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            data,
+            "mismatch for {phone_path}"
+        );
     }
 }
 
@@ -945,15 +1231,23 @@ fn h_cut_listing_and_killed_internal_find_are_errors() {
 
     phone.set_cut_find(INTERNAL_ROOT, true);
     let err = backup::scan(&phone.server(), phone.serial()).unwrap_err();
-    assert!(err.chain().any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
+    assert!(err
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
 
     phone.set_cut_find(INTERNAL_ROOT, false);
     phone.set_cut_find(b"/storage/CARD1", true);
     let err = backup::scan(&phone.server(), phone.serial()).unwrap_err();
-    assert!(err.chain().any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
+    assert!(err
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
 
     phone.set_cut_find(b"/storage/CARD1", false);
-    phone.set_find_status(INTERNAL_ROOT, 137, b"find: /storage/emulated/0/Android: Permission denied\n");
+    phone.set_find_status(
+        INTERNAL_ROOT,
+        137,
+        b"find: /storage/emulated/0/Android: Permission denied\n",
+    );
     assert!(backup::scan(&phone.server(), phone.serial()).is_err());
 }
 
@@ -962,28 +1256,58 @@ fn i_unreadable_sd_card_is_skipped_while_others_copy() {
     let phone = FakePhone::start();
     phone.add_sd_card("BADCARD");
     phone.add_sd_card("GOODCARD");
-    phone.put(b"/storage/emulated/0/internal.txt", b"internal", 1_700_000_001);
+    phone.put(
+        b"/storage/emulated/0/internal.txt",
+        b"internal",
+        1_700_000_001,
+    );
     phone.put(b"/storage/BADCARD/partial.txt", b"partial", 1_700_000_002);
     phone.put(b"/storage/GOODCARD/card.txt", b"card data", 1_700_000_003);
     phone.set_find_status(b"/storage/BADCARD", 137, b"Killed\n");
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    assert!(scan.skipped.iter().any(|l| l.contains("BADCARD") && l.contains("137")));
+    assert!(scan
+        .skipped
+        .iter()
+        .any(|l| l.contains("BADCARD") && l.contains("137")));
     assert!(!scan.refused.iter().any(|l| l.contains("BADCARD")));
-    assert!(!scan.files.iter().any(|f| f.path.starts_with(b"/storage/BADCARD")));
+    assert!(!scan
+        .files
+        .iter()
+        .any(|f| f.path.starts_with(b"/storage/BADCARD")));
 
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
-    assert!(report.skipped.iter().any(|l| l.contains("BADCARD") && l.contains("137")));
+    assert!(report
+        .skipped
+        .iter()
+        .any(|l| l.contains("BADCARD") && l.contains("137")));
     assert!(!report.refused.iter().any(|l| l.contains("BADCARD")));
     let saved = read_report(dest.path());
-    assert!(saved["skipped"].as_array().unwrap().iter().any(|v| v.as_str().is_some_and(|s| s.contains("BADCARD"))));
+    assert!(saved["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().is_some_and(|s| s.contains("BADCARD"))));
     assert_eq!(
         collect_files(&dest.path().join("Files")),
         vec![
-            ("Internal storage/internal.txt".to_string(), b"internal".to_vec()),
-            ("SD card GOODCARD/card.txt".to_string(), b"card data".to_vec()),
+            (
+                "Internal storage/internal.txt".to_string(),
+                b"internal".to_vec()
+            ),
+            (
+                "SD card GOODCARD/card.txt".to_string(),
+                b"card data".to_vec()
+            ),
         ]
     );
 }
@@ -1000,8 +1324,17 @@ fn j_transport_failure_after_refusal_ends_as_lost_connection() {
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
     // Let the first sync connection run, then fail the next transport (after refused.txt closes sync).
     phone.set_transport_fail_after(Some(1));
-    let err = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap_err();
-    assert!(err.chain().any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
+    let err = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(err
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
 
     let report = read_report(dest.path());
     assert_eq!(report["finished"], Value::Bool(false));
@@ -1024,7 +1357,14 @@ fn k_user_unfinished_folder_survives_untouched() {
     fs::write(user_dir.join("keep.txt"), b"user keep").unwrap();
 
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert_eq!(report.copied, 2);
     assert_eq!(
@@ -1039,11 +1379,18 @@ fn k_user_unfinished_folder_survives_untouched() {
 #[test]
 fn l_binary_prints_reconnect_advice_only_when_connection_was_lost() {
     let phone = FakePhone::start();
-    phone.put(b"/storage/emulated/0/big.bin", &pattern_bytes(200_000), 1_700_000_001);
+    phone.put(
+        b"/storage/emulated/0/big.bin",
+        &pattern_bytes(200_000),
+        1_700_000_001,
+    );
 
     let dest = TempDir::new().unwrap();
     phone.set_drop_halfway(Some(b"/storage/emulated/0/big.bin"));
-    let lost_out = run_binary(phone.addr(), &[OsStr::new("backup"), dest.path().as_os_str()]);
+    let lost_out = run_binary(
+        phone.addr(),
+        &[OsStr::new("backup"), dest.path().as_os_str()],
+    );
     assert!(!lost_out.status.success());
     let lost_err = String::from_utf8_lossy(&lost_out.stderr);
     assert!(lost_err.contains(RECONNECT), "stderr was: {lost_err}");
@@ -1052,10 +1399,16 @@ fn l_binary_prints_reconnect_advice_only_when_connection_was_lost() {
     let tmp = TempDir::new().unwrap();
     let file_as_dest = tmp.path().join("already-a-file");
     fs::write(&file_as_dest, b"not a directory").unwrap();
-    let local_out = run_binary(phone.addr(), &[OsStr::new("backup"), file_as_dest.as_os_str()]);
+    let local_out = run_binary(
+        phone.addr(),
+        &[OsStr::new("backup"), file_as_dest.as_os_str()],
+    );
     assert!(!local_out.status.success());
     let local_err = String::from_utf8_lossy(&local_out.stderr);
-    assert!(local_err.contains("the copy did not finish"), "stderr was: {local_err}");
+    assert!(
+        local_err.contains("the copy did not finish"),
+        "stderr was: {local_err}"
+    );
     assert!(!local_err.contains(RECONNECT), "stderr was: {local_err}");
 }
 
@@ -1070,23 +1423,46 @@ fn m_binary_exit_codes_for_skipped_card_and_ordinary_refused() {
     let scan_out = run_binary(phone.addr(), &[OsStr::new("scan")]);
     assert_eq!(scan_out.status.code(), Some(2));
     let scan_stdout = String::from_utf8_lossy(&scan_out.stdout);
-    assert!(scan_stdout.contains("1 storage could not be listed and was not copied:"), "stdout: {scan_stdout}");
+    assert!(
+        scan_stdout.contains("1 storage could not be listed and was not copied:"),
+        "stdout: {scan_stdout}"
+    );
     assert!(scan_stdout.contains("BADCARD"));
-    assert!(!scan_stdout.contains("opened every folder"), "stdout: {scan_stdout}");
+    assert!(
+        !scan_stdout.contains("opened every folder"),
+        "stdout: {scan_stdout}"
+    );
 
     let dest1 = TempDir::new().unwrap();
-    let backup_out = run_binary(phone.addr(), &[OsStr::new("backup"), dest1.path().as_os_str()]);
+    let backup_out = run_binary(
+        phone.addr(),
+        &[OsStr::new("backup"), dest1.path().as_os_str()],
+    );
     assert_eq!(backup_out.status.code(), Some(2));
     let backup_stdout = String::from_utf8_lossy(&backup_out.stdout);
-    assert!(backup_stdout.contains("1 storage could not be listed and was not copied:"), "stdout: {backup_stdout}");
+    assert!(
+        backup_stdout.contains("1 storage could not be listed and was not copied:"),
+        "stdout: {backup_stdout}"
+    );
     assert!(backup_stdout.contains("BADCARD"));
-    assert!(!backup_stdout.contains("opened every folder"), "stdout: {backup_stdout}");
+    assert!(
+        !backup_stdout.contains("opened every folder"),
+        "stdout: {backup_stdout}"
+    );
 
     let clean_phone = FakePhone::start();
     clean_phone.put(b"/storage/emulated/0/ok.txt", b"ok", 1_700_000_001);
     let dest_clean = TempDir::new().unwrap();
-    let clean_out = run_binary(clean_phone.addr(), &[OsStr::new("backup"), dest_clean.path().as_os_str()]);
-    assert_eq!(clean_out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&clean_out.stderr));
+    let clean_out = run_binary(
+        clean_phone.addr(),
+        &[OsStr::new("backup"), dest_clean.path().as_os_str()],
+    );
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
     assert!(String::from_utf8_lossy(&clean_out.stdout).contains("opened every folder"));
 
     let refused_phone = FakePhone::start();
@@ -1097,8 +1473,16 @@ fn m_binary_exit_codes_for_skipped_card_and_ordinary_refused() {
         b"find: /storage/emulated/0/Android/data: Permission denied\n",
     );
     let dest2 = TempDir::new().unwrap();
-    let ok_out = run_binary(refused_phone.addr(), &[OsStr::new("backup"), dest2.path().as_os_str()]);
-    assert_eq!(ok_out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok_out.stderr));
+    let ok_out = run_binary(
+        refused_phone.addr(),
+        &[OsStr::new("backup"), dest2.path().as_os_str()],
+    );
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
 }
 
 #[test]
@@ -1106,23 +1490,43 @@ fn n_sd_card_killed_mid_record_is_skipped_and_others_copy() {
     let phone = FakePhone::start();
     phone.add_sd_card("BADCARD");
     phone.add_sd_card("GOODCARD");
-    phone.put(b"/storage/emulated/0/internal.txt", b"internal", 1_700_000_001);
+    phone.put(
+        b"/storage/emulated/0/internal.txt",
+        b"internal",
+        1_700_000_001,
+    );
     phone.put(b"/storage/BADCARD/partial.txt", b"partial", 1_700_000_002);
     phone.put(b"/storage/GOODCARD/card.txt", b"card data", 1_700_000_003);
     phone.set_find_status_truncated(b"/storage/BADCARD", 137, b"Killed\n");
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    assert!(scan.skipped.iter().any(|l| l.contains("BADCARD") && l.contains("137")));
+    assert!(scan
+        .skipped
+        .iter()
+        .any(|l| l.contains("BADCARD") && l.contains("137")));
     assert!(!scan.refused.iter().any(|l| l.contains("BADCARD")));
 
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert_eq!(
         collect_files(&dest.path().join("Files")),
         vec![
-            ("Internal storage/internal.txt".to_string(), b"internal".to_vec()),
-            ("SD card GOODCARD/card.txt".to_string(), b"card data".to_vec()),
+            (
+                "Internal storage/internal.txt".to_string(),
+                b"internal".to_vec()
+            ),
+            (
+                "SD card GOODCARD/card.txt".to_string(),
+                b"card data".to_vec()
+            ),
         ]
     );
 
@@ -1148,7 +1552,14 @@ fn o_leftover_part_files_are_removed_without_touching_other_entries() {
     fs::write(dir.join("moota-5.part/inside.txt"), b"folder file").unwrap();
 
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert!(!dir.join("moota-0.part").exists());
     assert!(!dir.join("moota-17.part").exists());
@@ -1158,7 +1569,10 @@ fn o_leftover_part_files_are_removed_without_touching_other_entries() {
             ("0".to_string(), b"user zero".to_vec()),
             ("keep.txt".to_string(), b"user keep".to_vec()),
             ("moota-1.part.txt".to_string(), b"user txt".to_vec()),
-            ("moota-5.part/inside.txt".to_string(), b"folder file".to_vec()),
+            (
+                "moota-5.part/inside.txt".to_string(),
+                b"folder file".to_vec()
+            ),
             ("moota-x.part".to_string(), b"user x".to_vec()),
         ]
     );
@@ -1167,20 +1581,37 @@ fn o_leftover_part_files_are_removed_without_touching_other_entries() {
 #[test]
 fn p_invalid_utf8_and_percent_text_paths_stay_distinct() {
     let phone = FakePhone::start();
-    phone.put_aliased(b"/storage/emulated/0/a\xffb", "emulated/0/__invalid_utf8", b"raw-bytes", 1_700_000_001);
+    phone.put_aliased(
+        b"/storage/emulated/0/a\xffb",
+        "emulated/0/__invalid_utf8",
+        b"raw-bytes",
+        1_700_000_001,
+    );
     phone.put(b"/storage/emulated/0/a%FFb", b"percent-text", 1_700_000_002);
 
     let dest = TempDir::new().unwrap();
     let scan1 = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report1 = backup::run(&phone.server(), phone.serial(), &scan1, dest.path(), &mut |_| {}).unwrap();
+    let report1 = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan1,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report1.finished);
     assert_eq!(report1.copied, 2);
     assert!(report1.failed.is_empty());
 
     let catalog = read_catalog_map(dest.path());
     assert_eq!(catalog.len(), 2);
-    let literal_local = catalog.get("/storage/emulated/0/a%FFb").expect("literal key");
-    let (_, raw_local) = catalog.iter().find(|(k, _)| k.starts_with("bytes:")).expect("bytes key");
+    let literal_local = catalog
+        .get("/storage/emulated/0/a%FFb")
+        .expect("literal key");
+    let (_, raw_local) = catalog
+        .iter()
+        .find(|(k, _)| k.starts_with("bytes:"))
+        .expect("bytes key");
     assert_ne!(literal_local, raw_local);
     let mut literal_path = dest.path().join("Files");
     literal_path.extend(literal_local.split('/'));
@@ -1191,7 +1622,14 @@ fn p_invalid_utf8_and_percent_text_paths_stay_distinct() {
 
     phone.clear_recv_log();
     let scan2 = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report2 = backup::run(&phone.server(), phone.serial(), &scan2, dest.path(), &mut |_| {}).unwrap();
+    let report2 = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan2,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert_eq!(report2.copied, 0);
     assert_eq!(report2.already_had, 2);
     assert!(phone.recv_log().is_empty());
@@ -1208,7 +1646,14 @@ fn q_long_question_mark_names_are_shortened_and_kept_apart() {
 
     let dest = TempDir::new().unwrap();
     let scan1 = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report1 = backup::run(&phone.server(), phone.serial(), &scan1, dest.path(), &mut |_| {}).unwrap();
+    let report1 = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan1,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report1.finished);
     assert_eq!(report1.copied, 2);
     assert!(report1.failed.is_empty());
@@ -1227,7 +1672,14 @@ fn q_long_question_mark_names_are_shortened_and_kept_apart() {
 
     phone.clear_recv_log();
     let scan2 = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report2 = backup::run(&phone.server(), phone.serial(), &scan2, dest.path(), &mut |_| {}).unwrap();
+    let report2 = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan2,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert_eq!(report2.copied, 0);
     assert_eq!(report2.already_had, 2);
     assert!(phone.recv_log().is_empty());
@@ -1247,8 +1699,14 @@ fn r_stalled_transfer_times_out_as_lost_and_rerun_finishes() {
     let scan = backup::scan(&server, phone.serial()).unwrap();
     let started = Instant::now();
     let err = backup::run(&server, phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
-    assert!(err.chain().any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(err
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_)))));
     assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
     assert!(!dest.path().join("Files/Internal storage/big.bin").exists());
     assert_no_part_files(dest.path());
@@ -1257,8 +1715,14 @@ fn r_stalled_transfer_times_out_as_lost_and_rerun_finishes() {
     let report = backup::run(&server, phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
     assert!(report.finished);
     assert!(report.failed.is_empty());
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/small.bin")).unwrap(), b"small");
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/big.bin")).unwrap(), big);
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/small.bin")).unwrap(),
+        b"small"
+    );
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/big.bin")).unwrap(),
+        big
+    );
 }
 
 #[test]
@@ -1267,13 +1731,25 @@ fn s_silent_listing_times_out_as_lost() {
     phone.put(b"/storage/emulated/0/a.txt", b"alpha", 1_700_000_001);
     phone.set_silent_find(INTERNAL_ROOT, true);
 
-    let server = phone.server().with_command_quiet_limit(Duration::from_millis(250));
+    let server = phone
+        .server()
+        .with_command_quiet_limit(Duration::from_millis(250));
     let started = Instant::now();
     let err = backup::scan(&server, phone.serial()).unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
-    let lost = err.chain().find_map(|c| c.downcast_ref::<adb::Error>()).expect("adb::Error");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+    let lost = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<adb::Error>())
+        .expect("adb::Error");
     assert!(matches!(lost, adb::Error::Lost(_)), "got {lost:?}");
-    assert!(lost.to_string().contains("stopped responding"), "got {lost}");
+    assert!(
+        lost.to_string().contains("stopped responding"),
+        "got {lost}"
+    );
 }
 
 #[test]
@@ -1284,22 +1760,47 @@ fn t_silent_checksum_times_out_as_lost_and_rerun_finishes() {
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
     phone.set_checksum_delay(Some(Duration::from_secs(5)));
-    let server = phone.server().with_command_quiet_limit(Duration::from_millis(250));
+    let server = phone
+        .server()
+        .with_command_quiet_limit(Duration::from_millis(250));
     let started = Instant::now();
     let err = backup::run(&server, phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
-    let lost = err.chain().find_map(|c| c.downcast_ref::<adb::Error>()).expect("adb::Error");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+    let lost = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<adb::Error>())
+        .expect("adb::Error");
     assert!(matches!(lost, adb::Error::Lost(_)), "got {lost:?}");
-    assert!(lost.to_string().contains("stopped responding"), "got {lost}");
+    assert!(
+        lost.to_string().contains("stopped responding"),
+        "got {lost}"
+    );
     assert_eq!(read_report(dest.path())["finished"], Value::Bool(false));
-    assert!(!dest.path().join("Files/Internal storage/small.txt").exists());
+    assert!(!dest
+        .path()
+        .join("Files/Internal storage/small.txt")
+        .exists());
     assert_no_part_files(dest.path());
 
     phone.set_checksum_delay(None);
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert!(report.failed.is_empty());
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/small.txt")).unwrap(), b"small");
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/small.txt")).unwrap(),
+        b"small"
+    );
 }
 
 #[test]
@@ -1318,7 +1819,10 @@ fn u_slow_checksum_for_big_file_gets_extra_time() {
     let report = backup::run(&server, phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
     assert!(report.finished);
     assert!(report.failed.is_empty());
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/big.bin")).unwrap(), big);
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/big.bin")).unwrap(),
+        big
+    );
 }
 
 #[test]
@@ -1334,25 +1838,48 @@ fn v_long_path_is_skipped_without_stopping_or_reconnecting() {
 
     let reason = "its path is too long for adb to send (1025 bytes, the limit is 1024)";
     let phone = FakePhone::start();
-    phone.put_aliased(long_1025.as_bytes(), "emulated/0/__long_1025.txt", b"too long", 1_700_000_001);
+    phone.put_aliased(
+        long_1025.as_bytes(),
+        "emulated/0/__long_1025.txt",
+        b"too long",
+        1_700_000_001,
+    );
     // An ordinary neighbour is used in backup::run because macOS caps whole paths at 1,024 bytes.
     phone.put(b"/storage/emulated/0/z.txt", b"ok bytes", 1_700_000_002);
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report.finished);
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].path, long_1025);
     assert_eq!(report.failed[0].reason, reason);
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/z.txt")).unwrap(), b"ok bytes");
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/z.txt")).unwrap(),
+        b"ok bytes"
+    );
     let sent = phone.recv_log();
     assert!(!sent.contains(&long_1025.as_bytes().to_vec()));
     assert!(sent.contains(&b"/storage/emulated/0/z.txt".to_vec()));
 
     let dest_bin = TempDir::new().unwrap();
-    let out = run_binary(phone.addr(), &[OsStr::new("backup"), dest_bin.path().as_os_str()]);
-    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run_binary(
+        phone.addr(),
+        &[OsStr::new("backup"), dest_bin.path().as_os_str()],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains(reason), "stdout: {stdout}");
@@ -1360,7 +1887,12 @@ fn v_long_path_is_skipped_without_stopping_or_reconnecting() {
     assert!(!stderr.contains(RECONNECT), "stderr: {stderr}");
 
     // Test the 1,024 / 1,025 byte boundary directly over sync so macOS PATH_MAX cannot interfere.
-    phone.put_aliased(exact_1024.as_bytes(), "emulated/0/__exact_1024.txt", b"exact 1024", 1_700_000_003);
+    phone.put_aliased(
+        exact_1024.as_bytes(),
+        "emulated/0/__exact_1024.txt",
+        b"exact 1024",
+        1_700_000_003,
+    );
     phone.clear_recv_log();
     let mut sync = phone.server().sync(phone.serial()).unwrap();
     let mut got = Vec::new();
@@ -1396,7 +1928,8 @@ fn v_long_path_is_skipped_without_stopping_or_reconnecting() {
     let mut fail_head = [0u8; 8];
     raw.read_exact(&mut fail_head).unwrap();
     assert_eq!(&fail_head[..4], b"FAIL");
-    let fail_len = u32::from_le_bytes([fail_head[4], fail_head[5], fail_head[6], fail_head[7]]) as usize;
+    let fail_len =
+        u32::from_le_bytes([fail_head[4], fail_head[5], fail_head[6], fail_head[7]]) as usize;
     let mut fail_body = vec![0u8; fail_len];
     raw.read_exact(&mut fail_body).unwrap();
     assert_eq!(&fail_body, b"path too long");
@@ -1415,24 +1948,47 @@ fn w_exact_1024_byte_path_that_cannot_fit_locally_does_not_stop_backup() {
     assert_eq!(exact_1024.len(), 1024);
     assert!(exact_1024.split('/').all(|part| part.len() < 255));
 
-    let reason = "its path is too long to save on this computer; a backup folder with a shorter path may help";
+    let reason =
+        "its path is too long to save on this computer; a backup folder with a shorter path may help";
     let phone = FakePhone::start();
-    phone.put_aliased(exact_1024.as_bytes(), "emulated/0/__exact_1024.txt", b"exact 1024", 1_700_000_001);
+    phone.put_aliased(
+        exact_1024.as_bytes(),
+        "emulated/0/__exact_1024.txt",
+        b"exact 1024",
+        1_700_000_001,
+    );
     phone.put(b"/storage/emulated/0/z.txt", b"ok bytes", 1_700_000_002);
 
     let dest = TempDir::new().unwrap();
     let scan = backup::scan(&phone.server(), phone.serial()).unwrap();
-    let report1 = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report1 = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report1.finished);
     assert_eq!(report1.copied, 1);
-    assert_eq!(fs::read(dest.path().join("Files/Internal storage/z.txt")).unwrap(), b"ok bytes");
+    assert_eq!(
+        fs::read(dest.path().join("Files/Internal storage/z.txt")).unwrap(),
+        b"ok bytes"
+    );
     assert_eq!(report1.failed.len(), 1);
     assert_eq!(report1.failed[0].path, exact_1024);
     assert_eq!(report1.failed[0].reason, reason);
     assert!(phone.recv_log().contains(&exact_1024.as_bytes().to_vec()));
     assert_no_part_files(dest.path());
 
-    let report2 = backup::run(&phone.server(), phone.serial(), &scan, dest.path(), &mut |_| {}).unwrap();
+    let report2 = backup::run(
+        &phone.server(),
+        phone.serial(),
+        &scan,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(report2.finished);
     assert_eq!(report2.already_had, 1);
     assert_eq!(report2.copied, 0);

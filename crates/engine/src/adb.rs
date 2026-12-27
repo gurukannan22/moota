@@ -118,7 +118,8 @@ impl Server {
 
     /// Silence limit for a checksum command whose largest file has `largest` bytes.
     pub fn checksum_quiet_limit(&self, largest: u64) -> Duration {
-        self.command_quiet_limit.saturating_add(Duration::from_secs(largest / self.checksum_speed))
+        self.command_quiet_limit
+            .saturating_add(Duration::from_secs(largest / self.checksum_speed))
     }
 
     fn connect(&self) -> Result<TcpStream> {
@@ -142,38 +143,56 @@ impl Server {
 
     fn open(&self, serial: &str, service: &[u8]) -> Result<TcpStream> {
         let mut stream = self.connect()?;
-        request(&mut stream, format!("host:transport:{serial}").as_bytes()).map_err(lost_if_refused)?;
+        request(&mut stream, format!("host:transport:{serial}").as_bytes())
+            .map_err(lost_if_refused)?;
         request(&mut stream, service).map_err(lost_if_refused)?;
         Ok(stream)
     }
 
     /// Runs a command on the phone. A connection that ends before the phone reports an
     /// exit status is an error, so a cut-off listing can never look like a complete one.
-    pub fn shell(&self, serial: &str, command: &[u8], quiet_limit: Duration) -> Result<ShellOutput> {
+    pub fn shell(
+        &self,
+        serial: &str,
+        command: &[u8],
+        quiet_limit: Duration,
+    ) -> Result<ShellOutput> {
         let mut service = b"shell,v2,raw:".to_vec();
         service.extend_from_slice(command);
         // Check before open(), which maps refusals to Lost.
         if service.len() > 0xffff {
-            return Err(Error::Refused("the request to the phone was too long".into()));
+            return Err(Error::Refused(
+                "the request to the phone was too long".into(),
+            ));
         }
         let mut stream = self.open(serial, &service)?;
         stream.set_read_timeout(Some(quiet_limit))?;
-        let mut out = ShellOutput { stdout: Vec::new(), stderr: Vec::new(), status: 0 };
+        let mut out = ShellOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            status: 0,
+        };
         loop {
             let mut head = [0u8; 5];
             stream.read_exact(&mut head)?;
             let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
             let mut packet = (&mut stream).take(u64::from(len));
             match head[0] {
-                1 => { packet.read_to_end(&mut out.stdout)?; }
-                2 => { packet.read_to_end(&mut out.stderr)?; }
+                1 => {
+                    packet.read_to_end(&mut out.stdout)?;
+                }
+                2 => {
+                    packet.read_to_end(&mut out.stderr)?;
+                }
                 3 => {
                     let mut status = [0u8; 1];
                     packet.read_exact(&mut status)?;
                     out.status = status[0];
                     return Ok(out);
                 }
-                _ => { io::copy(&mut packet, &mut io::sink())?; }
+                _ => {
+                    io::copy(&mut packet, &mut io::sink())?;
+                }
             }
             if packet.limit() != 0 {
                 return Err(protocol_error("the phone stopped in the middle of a reply"));
@@ -182,7 +201,9 @@ impl Server {
     }
 
     pub fn sync(&self, serial: &str) -> Result<Sync> {
-        Ok(Sync { stream: self.open(serial, b"sync:")? })
+        Ok(Sync {
+            stream: self.open(serial, b"sync:")?,
+        })
     }
 }
 
@@ -194,7 +215,11 @@ pub struct Sync {
 impl Sync {
     /// Sends the contents of one phone file to `sink`, piece by piece.
     /// After any error, drop this connection and open a new one.
-    pub fn receive(&mut self, path: &[u8], mut sink: impl FnMut(&[u8]) -> io::Result<()>) -> Result<()> {
+    pub fn receive(
+        &mut self,
+        path: &[u8],
+        mut sink: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<()> {
         if path.len() > MAX_PATH {
             return Err(Error::Refused(format!(
                 "its path is too long for adb to send ({} bytes, the limit is {MAX_PATH})",
@@ -221,7 +246,9 @@ impl Sync {
                 }
                 b"FAIL" => {
                     self.stream.read_exact(&mut buffer[..len])?;
-                    return Err(Error::Refused(String::from_utf8_lossy(&buffer[..len]).into_owned()));
+                    return Err(Error::Refused(
+                        String::from_utf8_lossy(&buffer[..len]).into_owned(),
+                    ));
                 }
                 _ => return Err(protocol_error("the phone sent an unknown reply")),
             }
@@ -238,7 +265,9 @@ fn lost_if_refused(error: Error) -> Error {
 
 fn request(stream: &mut TcpStream, service: &[u8]) -> Result<()> {
     if service.len() > 0xffff {
-        return Err(Error::Refused("the request to the phone was too long".into()));
+        return Err(Error::Refused(
+            "the request to the phone was too long".into(),
+        ));
     }
     let mut message = format!("{:04x}", service.len()).into_bytes();
     message.extend_from_slice(service);
@@ -249,9 +278,13 @@ fn request(stream: &mut TcpStream, service: &[u8]) -> Result<()> {
         b"OKAY" => Ok(()),
         b"FAIL" => {
             let reason = read_hex_block(stream)?;
-            Err(Error::Refused(String::from_utf8_lossy(&reason).into_owned()))
+            Err(Error::Refused(
+                String::from_utf8_lossy(&reason).into_owned(),
+            ))
         }
-        _ => Err(protocol_error("port 5037 is answered by something other than adb")),
+        _ => Err(protocol_error(
+            "port 5037 is answered by something other than adb",
+        )),
     }
 }
 
@@ -276,7 +309,11 @@ fn parse_devices(list: &str) -> Vec<Device> {
             let model = words
                 .find_map(|w| w.strip_prefix("model:"))
                 .map(|m| m.replace('_', " "));
-            Some(Device { serial, state, model })
+            Some(Device {
+                serial,
+                state,
+                model,
+            })
         })
         .collect()
 }
@@ -299,17 +336,32 @@ pub fn quote(path: &[u8]) -> Vec<u8> {
 pub fn find_adb() -> PathBuf {
     let name = if cfg!(windows) { "adb.exe" } else { "adb" };
     let mut places = Vec::new();
-    if let Some(folder) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+    if let Some(folder) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
         places.push(folder.join(name));
         places.push(folder.join("platform-tools").join(name));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        places.push(Path::new(&local).join("Android/Sdk/platform-tools").join(name));
+        places.push(
+            Path::new(&local)
+                .join("Android/Sdk/platform-tools")
+                .join(name),
+        );
     }
     if let Some(home) = std::env::var_os("HOME") {
-        places.push(Path::new(&home).join("Library/Android/sdk/platform-tools").join(name));
+        places.push(
+            Path::new(&home)
+                .join("Library/Android/sdk/platform-tools")
+                .join(name),
+        );
     }
-    places.into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name))
+    places
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 pub fn start_server(adb: &Path) -> io::Result<()> {
@@ -317,7 +369,9 @@ pub fn start_server(adb: &Path) -> io::Result<()> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_string()))
+        Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
     }
 }
 
@@ -330,7 +384,14 @@ mod tests {
         let list = "R5CT\tdevice usb:1-1 product:a model:Pixel_8 device:b transport_id:1\nABC unauthorized usb:1-2\n";
         let devices = parse_devices(list);
         assert_eq!(devices[0].model.as_deref(), Some("Pixel 8"));
-        assert_eq!(devices[1], Device { serial: "ABC".into(), state: "unauthorized".into(), model: None });
+        assert_eq!(
+            devices[1],
+            Device {
+                serial: "ABC".into(),
+                state: "unauthorized".into(),
+                model: None
+            }
+        );
     }
 
     #[test]
@@ -344,7 +405,9 @@ mod tests {
         assert_eq!(server.checksum_quiet_limit(0), Duration::from_secs(5 * 60));
         let twenty_gib = 20u64 * 1024 * 1024 * 1024;
         assert!(server.checksum_quiet_limit(twenty_gib) >= Duration::from_secs(80 * 60));
-        let zero_speed = server.with_checksum_speed(0).with_command_quiet_limit(Duration::from_secs(1));
+        let zero_speed = server
+            .with_checksum_speed(0)
+            .with_command_quiet_limit(Duration::from_secs(1));
         assert_eq!(zero_speed.checksum_quiet_limit(10), Duration::from_secs(11));
     }
 

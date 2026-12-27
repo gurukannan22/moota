@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
 use moota_engine::adb::{self, Device, Server};
 use moota_engine::backup::{self, human, Progress, Report};
-use clap::{Parser, Subcommand};
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -9,7 +9,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(name = "moota-cli", version, about = "Copies every file an Android phone will release to this computer, and checks each copy.")]
+#[command(
+    name = "moota-cli",
+    version,
+    about = "Copies every file an Android phone will release to this computer, and checks each copy."
+)]
 struct Cli {
     /// Which phone to use, when more than one is connected
     #[arg(long, global = true)]
@@ -65,13 +69,21 @@ fn run() -> Result<bool> {
             println!("No phone found.");
         }
         for d in &devices {
-            println!("{}  {}  {}", d.serial, d.state, d.model.as_deref().unwrap_or(""));
+            println!(
+                "{}  {}  {}",
+                d.serial,
+                d.state,
+                d.model.as_deref().unwrap_or("")
+            );
         }
         return Ok(true);
     }
 
     let phone = choose(&devices, cli.serial.as_deref())?;
-    println!("Looking through {}...", phone.model.as_deref().unwrap_or(&phone.serial));
+    println!(
+        "Looking through {}...",
+        phone.model.as_deref().unwrap_or(&phone.serial)
+    );
     let scan = backup::scan(&server, &phone.serial).map_err(|e| {
         if is_lost(&e) {
             e.context("Reconnect the phone and run the same command to continue")
@@ -92,7 +104,9 @@ fn run() -> Result<bool> {
         }
         Action::Backup { folder } => {
             let mut meter = Meter::new();
-            let result = backup::run(&server, &phone.serial, &scan, &folder, &mut |p| meter.show(p));
+            let result = backup::run(&server, &phone.serial, &scan, &folder, &mut |p| {
+                meter.show(p)
+            });
             meter.end();
             let report = result.map_err(|e| {
                 let context = finish_context(&e);
@@ -106,7 +120,12 @@ fn run() -> Result<bool> {
 }
 
 fn is_lost(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| matches!(cause.downcast_ref::<adb::Error>(), Some(adb::Error::Lost(_))))
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<adb::Error>(),
+            Some(adb::Error::Lost(_))
+        )
+    })
 }
 
 fn finish_context(error: &anyhow::Error) -> &'static str {
@@ -119,24 +138,35 @@ fn finish_context(error: &anyhow::Error) -> &'static str {
 
 fn choose<'a>(devices: &'a [Device], serial: Option<&str>) -> Result<&'a Device> {
     let device = match serial {
-        Some(s) => devices.iter().find(|d| d.serial == s).with_context(|| format!("no phone with serial {s}"))?,
+        Some(s) => devices
+            .iter()
+            .find(|d| d.serial == s)
+            .with_context(|| format!("no phone with serial {s}"))?,
         None => match devices {
             [] => bail!("no phone found. Plug it in and turn on USB debugging"),
             [one] => one,
-            _ => bail!("more than one phone is connected. Add --serial; the devices command lists them"),
+            _ => bail!(
+                "more than one phone is connected. Add --serial; the devices command lists them"
+            ),
         },
     };
     match device.state.as_str() {
         "device" => Ok(device),
-        "unauthorized" => bail!("the phone is waiting for permission. Unlock it, tap Allow, and try again"),
-        other => bail!("the phone is not ready ({other}). Unplug it, plug it in again, and try again"),
+        "unauthorized" => {
+            bail!("the phone is waiting for permission. Unlock it, tap Allow, and try again")
+        }
+        other => {
+            bail!("the phone is not ready ({other}). Unplug it, plug it in again, and try again")
+        }
     }
 }
 
 fn print_report(report: &Report) {
     println!(
         "Copied and checked {} files, {}. {} were already in the backup.",
-        report.copied, human(report.copied_bytes), report.already_had
+        report.copied,
+        human(report.copied_bytes),
+        report.already_had
     );
     if !report.failed.is_empty() {
         println!("\n{} files could not be copied:", report.failed.len());
@@ -150,8 +180,15 @@ fn print_report(report: &Report) {
 
 fn print_skipped(skipped: &[String]) {
     if !skipped.is_empty() {
-        let (word, verb) = if skipped.len() == 1 { ("storage", "was") } else { ("storages", "were") };
-        println!("\n{} {word} could not be listed and {verb} not copied:", skipped.len());
+        let (word, verb) = if skipped.len() == 1 {
+            ("storage", "was")
+        } else {
+            ("storages", "were")
+        };
+        println!(
+            "\n{} {word} could not be listed and {verb} not copied:",
+            skipped.len()
+        );
         for line in skipped {
             println!("  {line}");
         }
@@ -180,18 +217,30 @@ struct Meter {
 
 impl Meter {
     fn new() -> Self {
-        Meter { started: Instant::now(), shown: None, live: std::io::stdout().is_terminal() }
+        Meter {
+            started: Instant::now(),
+            shown: None,
+            live: std::io::stdout().is_terminal(),
+        }
     }
 
     fn show(&mut self, p: &Progress) {
-        if !self.live || self.shown.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+        if !self.live
+            || self
+                .shown
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
             return;
         }
         self.shown = Some(Instant::now());
         let speed = p.done_bytes as f64 / self.started.elapsed().as_secs_f64().max(0.001);
         print!(
             "\r{} of {}, {} of {} files checked, {}/s   ",
-            human(p.done_bytes), human(p.total_bytes), p.done_files, p.total_files, human(speed as u64)
+            human(p.done_bytes),
+            human(p.total_bytes),
+            p.done_files,
+            p.total_files,
+            human(speed as u64)
         );
         let _ = std::io::stdout().flush();
     }

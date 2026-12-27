@@ -28,10 +28,16 @@ pub fn as_text(path: &[u8]) -> String {
 fn safe_part(part: &str) -> String {
     let mut safe = String::new();
     let last = part.chars().count().saturating_sub(1);
-    let stem = part.split('.').next().unwrap_or("").trim_end().to_lowercase();
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_lowercase();
     let reserved = RESERVED.contains(&stem.as_str());
     for (i, c) in part.chars().enumerate() {
-        let forbidden = c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*');
+        let forbidden =
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*');
         let bad_end = i == last && matches!(c, '.' | ' ');
         if forbidden || bad_end || (reserved && i == 0) {
             let mut bytes = [0u8; 4];
@@ -68,7 +74,11 @@ fn shorten_part(escaped: &str) -> String {
     }
     let trimmed = if ext.is_empty() {
         let t = stem[..end].trim_end_matches(['.', ' ']);
-        if t.is_empty() { "_" } else { t }
+        if t.is_empty() {
+            "_"
+        } else {
+            t
+        }
     } else {
         &stem[..end]
     };
@@ -77,7 +87,12 @@ fn shorten_part(escaped: &str) -> String {
 
 /// The path inside the backup folder, with `/` between parts.
 pub fn local_path(relative: &str) -> String {
-    relative.split('/').filter(|p| !p.is_empty()).map(safe_part).collect::<Vec<_>>().join("/")
+    relative
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .map(safe_part)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Remembers which local paths are taken. Windows and Mac normally treat `A.jpg` and
@@ -94,7 +109,9 @@ impl Taken {
         let mut path = wanted.to_string();
         let mut n = 2;
         while !self.0.insert(path.to_lowercase()) {
-            let (folder, file) = wanted.rsplit_once('/').map_or(("", wanted), |(d, f)| (d, f));
+            let (folder, file) = wanted
+                .rsplit_once('/')
+                .map_or(("", wanted), |(d, f)| (d, f));
             let (stem, ext) = match file.rfind('.') {
                 Some(dot) if dot > 0 => file.split_at(dot),
                 _ => (file, ""),
@@ -175,7 +192,8 @@ mod tests {
         let short_spaces = local_path(&trailing_spaces);
         assert_eq!(short_spaces, "a".repeat(238));
 
-        let trailing_dots_long_ext = format!("{} {}.{}", "a".repeat(238), ".".repeat(5), "e".repeat(25));
+        let trailing_dots_long_ext =
+            format!("{} {}.{}", "a".repeat(238), ".".repeat(5), "e".repeat(25));
         let short_trailing = local_path(&trailing_dots_long_ext);
         assert!(short_trailing.len() <= 240);
         assert!(!short_trailing.ends_with(['.', ' ']));
