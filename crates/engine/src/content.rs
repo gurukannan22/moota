@@ -9,6 +9,7 @@ const REFUSED_ITEM: &str = "Android would not let Moota read this attachment";
 const BAD_ANSWER: &str = "the phone gave an answer Moota does not understand";
 const KEPT_CHANGING_LIST: &str = "this list kept changing on the phone while it was being read";
 const KEPT_CHANGING_ITEM: &str = "this attachment kept changing while it was being copied";
+const AMBIGUOUS_SINGLE: &str = "this entry could not be read on its own";
 const INVALID_QUERY: &str = "invalid content query";
 const NO_RESULT: &[u8] = b"No result found.\n";
 const MAX_TABLE_TRIES: usize = 3;
@@ -183,6 +184,117 @@ pub fn read_item(server: &Server, serial: &str, uri: &str) -> adb::Result<Vec<u8
         }
     }
     Err(Error::Refused(KEPT_CHANGING_ITEM.to_string()))
+}
+
+/// Reads a single text column filtered by `filter.0 = filter.1`.
+///
+/// Rejects any answer containing a newline inside the value or more than one
+/// row, because Android's unquoted `content query` output cannot distinguish
+/// those reliably in a single-row lookup.
+pub fn read_single_text(
+    server: &Server,
+    serial: &str,
+    uri: &str,
+    column: &str,
+    filter: (&str, i64),
+) -> adb::Result<Option<Option<String>>> {
+    validate_uri(uri)?;
+    validate_column(column)?;
+    validate_column(filter.0)?;
+
+    let projection = format!("_id:{column}");
+    let where_clause = format!("{}={}", filter.0, filter.1);
+    let out = run_query(server, serial, uri, &projection, Some(&where_clause))?;
+    parse_single_filtered_text(&out.stdout, column)
+}
+
+fn parse_single_filtered_text(stdout: &[u8], column: &str) -> adb::Result<Option<Option<String>>> {
+    if stdout.is_empty() {
+        return Err(Error::Refused(BAD_ANSWER.to_string()));
+    }
+    if is_no_result(stdout) {
+        return Ok(None);
+    }
+    let Some(line) = stdout.strip_suffix(b"\n") else {
+        return Err(Error::Refused(AMBIGUOUS_SINGLE.to_string()));
+    };
+    if line.contains(&b'\n') {
+        return Err(Error::Refused(AMBIGUOUS_SINGLE.to_string()));
+    }
+    let after_row = line
+        .strip_prefix(b"Row: 0 _id=")
+        .ok_or_else(|| Error::Refused(BAD_ANSWER.to_string()))?;
+    let (_, after_id) =
+        parse_signed_int_prefix(after_row).ok_or_else(|| Error::Refused(BAD_ANSWER.to_string()))?;
+    let val_bytes = after_id
+        .strip_prefix(b", ")
+        .and_then(|s| s.strip_prefix(column.as_bytes()))
+        .and_then(|s| s.strip_prefix(b"="))
+        .ok_or_else(|| Error::Refused(BAD_ANSWER.to_string()))?;
+    let value = String::from_utf8_lossy(val_bytes).into_owned();
+    if value == "NULL" {
+        Ok(Some(None))
+    } else {
+        Ok(Some(Some(value)))
+    }
+}
+
+/// Reads a single-column list in one query, accepting rows in any order.
+///
+/// Intended for provider lists whose values cannot contain line breaks and
+/// whose providers may ignore projection or sort (such as
+/// `mms-sms/canonical-addresses` and `mms-sms/conversations?simple=true`).
+pub fn read_lines(
+    server: &Server,
+    serial: &str,
+    uri: &str,
+    column: &str,
+) -> adb::Result<Vec<(i64, Option<String>)>> {
+    validate_uri(uri)?;
+    validate_column(column)?;
+    let projection = format!("_id:{column}");
+    let out = run_query(server, serial, uri, &projection, None)?;
+    parse_lines(&out.stdout, column)
+}
+
+fn parse_lines(stdout: &[u8], column: &str) -> adb::Result<Vec<(i64, Option<String>)>> {
+    if stdout.is_empty() {
+        return Err(Error::Refused(BAD_ANSWER.to_string()));
+    }
+    if is_no_result(stdout) {
+        return Ok(Vec::new());
+    }
+    let Some(body) = stdout.strip_suffix(b"\n") else {
+        return Err(Error::Refused(BAD_ANSWER.to_string()));
+    };
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for (expected_idx, raw_line) in body.split(|&b| b == b'\n').enumerate() {
+        let after_row = raw_line
+            .strip_prefix(b"Row: ")
+            .ok_or_else(|| Error::Refused(BAD_ANSWER.to_string()))?;
+        let (row_idx, after_idx) =
+            parse_row_index(after_row).ok_or_else(|| Error::Refused(BAD_ANSWER.to_string()))?;
+        if row_idx != expected_idx {
+            return Err(Error::Refused(BAD_ANSWER.to_string()));
+        }
+        let after_id_prefix = after_idx
+            .strip_prefix(b" _id=")
+            .ok_or_else(|| Error::Refused(BAD_ANSWER.to_string()))?;
+        let (id, after_id) = parse_signed_int_prefix(after_id_prefix)
+            .ok_or_else(|| Error::Refused(BAD_ANSWER.to_string()))?;
+        if !seen.insert(id) {
+            return Err(Error::Refused(BAD_ANSWER.to_string()));
+        }
+        let val_bytes = after_id
+            .strip_prefix(b", ")
+            .and_then(|s| s.strip_prefix(column.as_bytes()))
+            .and_then(|s| s.strip_prefix(b"="))
+            .ok_or_else(|| Error::Refused(BAD_ANSWER.to_string()))?;
+        let value = String::from_utf8_lossy(val_bytes).into_owned();
+        rows.push((id, (value != "NULL").then_some(value)));
+    }
+    Ok(rows)
 }
 
 fn validate_uri(uri: &str) -> adb::Result<()> {
@@ -617,5 +729,73 @@ mod tests {
             parse_single_text(single, 1, "body").ok(),
             Some("x\nRow: 0 _id=1, body=y".to_string())
         );
+    }
+
+    #[test]
+    fn parses_single_filtered_text_strictly() {
+        assert_eq!(
+            parse_single_filtered_text(b"No result found.\n", "address").ok(),
+            Some(None)
+        );
+        assert_eq!(
+            parse_single_filtered_text(b"Row: 0 _id=7, address=+10000000001\n", "address").ok(),
+            Some(Some(Some("+10000000001".to_string())))
+        );
+        assert_eq!(
+            parse_single_filtered_text(b"Row: 0 _id=7, address=NULL\n", "address").ok(),
+            Some(Some(None))
+        );
+        assert!(matches!(
+            parse_single_filtered_text(b"Row: 0 _id=7, address=a\nb\n", "address"),
+            Err(Error::Refused(msg)) if msg == AMBIGUOUS_SINGLE
+        ));
+        assert!(matches!(
+            parse_single_filtered_text(
+                b"Row: 0 _id=7, address=a\nRow: 1 _id=8, address=b\n",
+                "address"
+            ),
+            Err(Error::Refused(msg)) if msg == AMBIGUOUS_SINGLE
+        ));
+        assert!(matches!(
+            parse_single_filtered_text(b"Row: 0 _id=7, address=a", "address"),
+            Err(Error::Refused(msg)) if msg == AMBIGUOUS_SINGLE
+        ));
+    }
+
+    #[test]
+    fn parses_lines_in_any_order_and_rejects_malformed_answers() {
+        assert_eq!(
+            parse_lines(b"No result found.\n", "address").ok(),
+            Some(vec![])
+        );
+        let out = concat!(
+            "Row: 0 _id=9, address=+10000000009\n",
+            "Row: 1 _id=2, address=NULL\n",
+            "Row: 2 _id=5, address=+10000000005\n",
+        )
+        .as_bytes();
+        assert_eq!(
+            parse_lines(out, "address").ok(),
+            Some(vec![
+                (9, Some("+10000000009".to_string())),
+                (2, None),
+                (5, Some("+10000000005".to_string())),
+            ])
+        );
+
+        let bad_cases: &[&[u8]] = &[
+            b"",
+            b"Row: 0 _id=1, address=ok",
+            b"Row: 0 _id=1, address=line1\nline2\n",
+            b"Row: 0 _id=1, address=x\nRow: 1 _id=2, address=fake\nRow: 1 _id=2, address=real\n",
+            b"Row: 0 _id=1, address=a\nRow: 1 _id=1, address=b\n",
+        ];
+        for case in bad_cases {
+            assert!(
+                matches!(parse_lines(case, "address"), Err(Error::Refused(msg)) if msg == BAD_ANSWER),
+                "expected BAD_ANSWER for {:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
     }
 }

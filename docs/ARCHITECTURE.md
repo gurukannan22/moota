@@ -67,7 +67,23 @@ text `"NULL"` from SQL `NULL` with `IS NULL`, then re-check the ids (retrying up
 the list changed). `No result found.` means empty. `Error while accessing provider` means refused:
 report it, never treat it as empty.
 
-Picture messages: list `content://mms/part`, read each part with `content read --uri`.
+Picture messages: list `content://mms/part`, read each part with `content read --uri`. Note that
+SMS dates are in milliseconds while MMS dates are in seconds (multiplied with overflow checking).
+Thread participants come from `content://mms-sms/conversations?simple=true` joined with
+`content://mms-sms/canonical-addresses`. `canonical-addresses` ignores projection and always emits
+`_id, address`, and `conversations?simple=true` ignores sort and orders rows newest-first (so ids
+arrive out of order); both are read with `read_lines`. In a one-to-one received picture message
+the sender is that sole participant; in group threads (or when participants are unknown or any
+recipient id cannot be resolved) Moota queries `content://mms/<id>/addr` individually because each
+shell call is slow. Android shows the shell only received and sent messages: drafts, unsent
+messages and picture messages not yet downloaded are hidden and cannot be detected, so the screens
+must say they are not included.
+
+Contacts: Android's built-in vCard export swallows errors and can end early while looking complete,
+so Moota reads `content://com.android.contacts/{contacts,data,groups}` directly with
+`content::read_table` (never requesting `data15`, which prints as `BLOB`) and formats vCard 3.0
+itself with proper escaping, UTF-8-safe 75-byte line folding, and per-photo streaming through
+`display_photo/<file_id>` with fallback to `data/<data_id>`.
 
 ### Restore
 

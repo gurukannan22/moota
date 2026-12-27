@@ -24,6 +24,8 @@ const CHECKSUM_SUFFIX: &[u8] = b"; do sha256sum < \"$f\" || echo unreadable; don
 const CONTENT_QUERY_PREFIX: &[u8] = b"content query --uri ";
 const CONTENT_READ_PREFIX: &[u8] = b"content read --uri ";
 const CONTENT_READ_SUM_SUFFIX: &[u8] = b" | sha256sum";
+const CANONICAL_ADDRESSES_URI: &str = "content://mms-sms/canonical-addresses";
+const CONVERSATIONS_URI: &str = "content://mms-sms/conversations?simple=true";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -489,6 +491,7 @@ fn check_transport(shared: &Shared, serial: &[u8]) -> Option<String> {
 enum WhereClause {
     LessOrEqual(i64),
     Equal(i64),
+    ColumnEqual(String, i64),
     LessOrEqualAndNull(i64, String),
 }
 
@@ -586,6 +589,15 @@ fn parse_where(clause: &str) -> Option<WhereClause> {
     }
     if let Some(rest) = clause.strip_prefix("_id=") {
         return Some(WhereClause::Equal(parse_strict_i64(rest)?));
+    }
+    if let Some((col, num_text)) = clause.split_once('=') {
+        if col.is_empty() || !col.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        return Some(WhereClause::ColumnEqual(
+            col.to_string(),
+            parse_strict_i64(num_text)?,
+        ));
     }
     None
 }
@@ -749,6 +761,7 @@ fn handle_content_query(
                 .find(|c| c.as_str() != "_id" && !table.columns.contains(*c))
                 .or_else(|| match where_clause {
                     Some(WhereClause::LessOrEqualAndNull(_, col))
+                    | Some(WhereClause::ColumnEqual(col, _))
                         if !table.columns.contains(col) =>
                     {
                         Some(col)
@@ -768,13 +781,32 @@ fn handle_content_query(
                         .filter(|&(after, _)| table.query_count >= after)
                         .map(|(_, rows)| rows)
                 });
+                // Android's MmsSmsProvider ignores projection on canonical-addresses and
+                // always emits `_id, address`, even when only `_id` is requested.
+                let canonical_cols = ["_id".to_string(), "address".to_string()];
+                let output_cols: &[String] = if uri == CANONICAL_ADDRESSES_URI {
+                    &canonical_cols
+                } else {
+                    projection
+                };
+                // Android's MmsSmsProvider ignores --sort on conversations?simple=true and
+                // orders by date (newest first), so ids arrive out of order.
+                let ordered_rows: Vec<(&i64, &BTreeMap<String, Value>)> =
+                    if uri == CONVERSATIONS_URI {
+                        table.rows.iter().rev().collect()
+                    } else {
+                        table.rows.iter().collect()
+                    };
                 let mut out = Vec::new();
                 let mut matched = 0usize;
-                for (&id, row) in &table.rows {
+                for (&id, row) in ordered_rows {
                     let keep = match where_clause {
                         None => true,
                         Some(WhereClause::LessOrEqual(max)) => id <= *max,
                         Some(WhereClause::Equal(target)) => id == *target,
+                        Some(WhereClause::ColumnEqual(col, target)) => {
+                            matches!(row.get(col), Some(Value::Int(n)) if *n == *target)
+                        }
                         Some(WhereClause::LessOrEqualAndNull(max, col)) => {
                             id <= *max && matches!(row.get(col), None | Some(Value::Null))
                         }
@@ -786,7 +818,7 @@ fn handle_content_query(
                         break;
                     }
                     out.extend_from_slice(format!("Row: {matched}").as_bytes());
-                    for (col_idx, col) in projection.iter().enumerate() {
+                    for (col_idx, col) in output_cols.iter().enumerate() {
                         if col_idx == 0 {
                             out.push(b' ');
                         } else {
@@ -1234,6 +1266,18 @@ mod tests {
             b"content query --uri 'content://sms' --user 0 --projection '_id' --where '_id>5' --sort '_id ASC'"
         )
         .is_err());
+        assert!(parse_command(
+            b"content query --uri 'content://mms/1/addr' --user 0 --projection '_id:address' --where 'type=137' --sort '_id ASC'"
+        )
+        .is_ok());
+        assert!(parse_command(
+            b"content query --uri 'content://mms/1/addr' --user 0 --projection '_id:address' --where 'bad-col=137' --sort '_id ASC'"
+        )
+        .is_err());
+        assert!(parse_command(
+            b"content query --uri 'content://mms/1/addr' --user 0 --projection '_id:address' --where 'type=abc' --sort '_id ASC'"
+        )
+        .is_err());
         assert!(parse_command(b"content read --uri 'content://mms/part/1' --user 0").is_ok());
         assert!(
             parse_command(b"content read --uri 'content://mms/part/1' --user 0 | sha256sum")
@@ -1243,6 +1287,81 @@ mod tests {
         assert!(parse_command(b"content read --uri 'content://mms/part/1' | sha256sum").is_err());
         assert!(
             parse_command(b"content read --uri 'content://mms/part/1' --user 0 | md5sum").is_err()
+        );
+    }
+
+    fn run_shell_stdout(phone: &FakePhone, command: &str) -> String {
+        let mut stream = TcpStream::connect(phone.addr()).unwrap();
+        let req = format!("host:transport:{}", phone.serial());
+        write_hex_block(&mut stream, req.as_bytes()).unwrap();
+        let mut okay = [0u8; 4];
+        stream.read_exact(&mut okay).unwrap();
+        assert_eq!(&okay, b"OKAY");
+
+        let svc = format!("shell,v2,raw:{command}");
+        write_hex_block(&mut stream, svc.as_bytes()).unwrap();
+        stream.read_exact(&mut okay).unwrap();
+        assert_eq!(&okay, b"OKAY");
+
+        let mut stdout = Vec::new();
+        loop {
+            let mut id = [0u8; 1];
+            stream.read_exact(&mut id).unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let len = u32::from_le_bytes(len_buf) as usize;
+            let mut data = vec![0u8; len];
+            stream.read_exact(&mut data).unwrap();
+            match id[0] {
+                1 => stdout.extend_from_slice(&data),
+                3 => break,
+                _ => {}
+            }
+        }
+        String::from_utf8(stdout).unwrap()
+    }
+
+    #[test]
+    fn canonical_addresses_ignores_projection_and_returns_id_and_address() {
+        let phone = FakePhone::start();
+        phone.put_row(
+            CANONICAL_ADDRESSES_URI,
+            &[
+                ("_id", Value::Int(1)),
+                ("address", Value::Text("+10000000001".into())),
+            ],
+        );
+        let out = run_shell_stdout(
+            &phone,
+            "content query --uri 'content://mms-sms/canonical-addresses' --user 0 --projection '_id' --sort '_id ASC'",
+        );
+        assert_eq!(out, "Row: 0 _id=1, address=+10000000001\n");
+    }
+
+    #[test]
+    fn conversations_simple_ignores_sort_and_returns_descending_ids() {
+        let phone = FakePhone::start();
+        phone.put_row(
+            CONVERSATIONS_URI,
+            &[
+                ("_id", Value::Int(2)),
+                ("recipient_ids", Value::Text("1".into())),
+            ],
+        );
+        phone.put_row(
+            CONVERSATIONS_URI,
+            &[
+                ("_id", Value::Int(9)),
+                ("recipient_ids", Value::Text("2".into())),
+            ],
+        );
+        let out = run_shell_stdout(
+            &phone,
+            "content query --uri 'content://mms-sms/conversations?simple=true' --user 0 --projection '_id:recipient_ids' --sort '_id ASC'",
+        );
+        assert_eq!(
+            out,
+            "Row: 0 _id=9, recipient_ids=2\nRow: 1 _id=2, recipient_ids=1\n"
         );
     }
 }
