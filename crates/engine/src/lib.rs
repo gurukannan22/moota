@@ -1,7 +1,11 @@
 pub mod adb;
 pub mod backup;
 pub mod content;
+pub mod duplicates;
+mod folder;
+pub mod iphone;
 pub mod kinds;
 pub mod names;
 pub mod personal;
 pub mod tools;
+pub mod whatsapp;

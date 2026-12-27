@@ -17,8 +17,13 @@ pub const MAX_PATH: usize = 1024;
 pub const INTERNAL_ROOT: &[u8] = b"/storage/emulated/0";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const STORAGE_CMD: &[u8] = b"readlink -f /sdcard; ls -1 /storage";
-const FIND_PREFIX: &[u8] = b"find ";
-const FIND_SUFFIX: &[u8] = b" -type f -exec stat -c '//%s/%Y/%n' {} +";
+const OLD_FIND_PREFIX: &[u8] = b"find ";
+const OLD_FIND_SUFFIX: &[u8] = b" -type f -exec stat -c '//%s/%Y/%n' {} +";
+const FIND_PREFIX: &[u8] = b"{ s=$( { { find ";
+const FIND_SUFFIX: &[u8] =
+    br#" -type f -print0; echo $? >&3; } | xargs -0 -r -s 65536 sh -c 'stat -c "//%s/%Y/%n" "$@"; [ $? -le 1 ] || exit 255' sh >&4; } 3>&1 ); x=$?; } 4>&1; [ "${s:-255}" -gt 1 ] && exit "${s:-255}"; [ "$x" -eq 0 ] || exit 125; exit "$s""#;
+const FIND_BATCH_BYTES: usize = 65_536;
+const ARG_POINTER_BYTES: usize = 8;
 const CHECKSUM_PREFIX: &[u8] = b"for f in ";
 const CHECKSUM_SUFFIX: &[u8] = b"; do sha256sum < \"$f\" || echo unreadable; done";
 const CONTENT_QUERY_PREFIX: &[u8] = b"content query --uri ";
@@ -72,6 +77,12 @@ struct FindOverride {
     truncate_stdout: bool,
 }
 
+#[derive(Clone)]
+struct BatchFailure {
+    after_batches: usize,
+    stderr: Vec<u8>,
+}
+
 #[derive(Default)]
 struct State {
     files: BTreeMap<Vec<u8>, FileEntry>,
@@ -87,6 +98,8 @@ struct State {
     checksum_delay: Option<Duration>,
     stop_after_checksum: Option<Arc<AtomicBool>>,
     find_status: HashMap<Vec<u8>, FindOverride>,
+    argument_limit: Option<usize>,
+    batch_failure: HashMap<Vec<u8>, BatchFailure>,
     transport_fail_after: Option<usize>,
     slow_chunk_delay: Option<Duration>,
     tables: HashMap<String, FakeTable>,
@@ -296,6 +309,25 @@ impl FakePhone {
             .expect("lock")
             .find_status
             .insert(root.to_vec(), ov);
+    }
+
+    pub fn set_argument_limit(&self, bytes: Option<usize>) {
+        self.shared.state.lock().expect("lock").argument_limit = bytes;
+    }
+
+    pub fn set_batch_failure(&self, root: &[u8], after_batches: usize, stderr: &[u8]) {
+        self.shared
+            .state
+            .lock()
+            .expect("lock")
+            .batch_failure
+            .insert(
+                root.to_vec(),
+                BatchFailure {
+                    after_batches,
+                    stderr: stderr.to_vec(),
+                },
+            );
     }
 
     pub fn set_transport_fail_after(&self, count: Option<usize>) {
@@ -508,6 +540,7 @@ enum WhereClause {
 
 enum ParsedCommand {
     Storage,
+    OldFind(Vec<u8>),
     Find(Vec<u8>),
     Checksums(Vec<Vec<u8>>),
     ContentQuery {
@@ -532,6 +565,14 @@ fn parse_command(command: &[u8]) -> Result<ParsedCommand, Vec<u8>> {
     {
         return parse_one_quoted_word(rest)
             .map(ParsedCommand::Find)
+            .ok_or_else(|| b"unexpected find command\n".to_vec());
+    }
+    if let Some(rest) = command
+        .strip_prefix(OLD_FIND_PREFIX)
+        .and_then(|s| s.strip_suffix(OLD_FIND_SUFFIX))
+    {
+        return parse_one_quoted_word(rest)
+            .map(ParsedCommand::OldFind)
             .ok_or_else(|| b"unexpected find command\n".to_vec());
     }
     if let Some(rest) = command
@@ -726,7 +767,8 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
             send_shell_packet(stream, 3, &[0])?;
             stream.flush()
         }
-        ParsedCommand::Find(root) => handle_find(stream, shared, &root),
+        ParsedCommand::OldFind(root) => handle_find(stream, shared, &root, false),
+        ParsedCommand::Find(root) => handle_find(stream, shared, &root, true),
         ParsedCommand::Checksums(paths) => handle_checksums(stream, shared, &paths),
         ParsedCommand::ContentQuery {
             uri,
@@ -1003,12 +1045,47 @@ fn handle_content_read(
     stream.flush()
 }
 
-fn handle_find(stream: &mut TcpStream, shared: &Shared, root: &[u8]) -> io::Result<()> {
-    let (cut_find, silent_find, override_status, stdout, exists) = {
+struct ListingBatch {
+    arg_bytes: usize,
+    stdout: Vec<u8>,
+}
+
+fn path_arg_bytes(path: &[u8]) -> usize {
+    path.len().saturating_add(1 + ARG_POINTER_BYTES)
+}
+
+fn group_listing_batches(records: Vec<(usize, Vec<u8>)>) -> Vec<ListingBatch> {
+    let mut batches = Vec::new();
+    let mut arg_bytes = 0usize;
+    let mut stdout = Vec::new();
+    for (cost, record) in records {
+        if !stdout.is_empty() && arg_bytes.saturating_add(cost) >= FIND_BATCH_BYTES {
+            batches.push(ListingBatch { arg_bytes, stdout });
+            arg_bytes = 0;
+            stdout = Vec::new();
+        }
+        arg_bytes = arg_bytes.saturating_add(cost);
+        stdout.extend_from_slice(&record);
+    }
+    if !stdout.is_empty() {
+        batches.push(ListingBatch { arg_bytes, stdout });
+    }
+    batches
+}
+
+fn handle_find(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    root: &[u8],
+    batched: bool,
+) -> io::Result<()> {
+    let (cut_find, silent_find, override_status, arg_limit, batch_failure, records, exists) = {
         let state = shared.state.lock().expect("lock");
         let cut = state.cut_find_root.contains(root);
         let silent = state.silent_find_root.contains(root);
         let ov = state.find_status.get(root).cloned();
+        let arg_limit = state.argument_limit;
+        let bf = state.batch_failure.get(root).cloned();
         let exists = root == INTERNAL_ROOT
             || root
                 .strip_prefix(b"/storage/")
@@ -1018,21 +1095,23 @@ fn handle_find(stream: &mut TcpStream, shared: &Shared, root: &[u8]) -> io::Resu
         if !prefix.ends_with(b"/") {
             prefix.push(b'/');
         }
-        let mut out = Vec::new();
+        let mut records = Vec::new();
         if exists {
             for (path, entry) in &state.files {
                 if path.starts_with(&prefix) {
-                    out.extend_from_slice(b"//");
-                    out.extend_from_slice(entry.data.len().to_string().as_bytes());
-                    out.push(b'/');
-                    out.extend_from_slice(entry.modified.to_string().as_bytes());
-                    out.push(b'/');
-                    out.extend_from_slice(path);
-                    out.push(b'\n');
+                    let mut line = Vec::new();
+                    line.extend_from_slice(b"//");
+                    line.extend_from_slice(entry.data.len().to_string().as_bytes());
+                    line.push(b'/');
+                    line.extend_from_slice(entry.modified.to_string().as_bytes());
+                    line.push(b'/');
+                    line.extend_from_slice(path);
+                    line.push(b'\n');
+                    records.push((path_arg_bytes(path), line));
                 }
             }
         }
-        (cut, silent, ov, out, exists)
+        (cut, silent, ov, arg_limit, bf, records, exists)
     };
 
     if silent_find {
@@ -1040,31 +1119,108 @@ fn handle_find(stream: &mut TcpStream, shared: &Shared, root: &[u8]) -> io::Resu
         return Ok(());
     }
     if cut_find {
+        let mut stdout = Vec::new();
+        for (_, line) in &records {
+            stdout.extend_from_slice(line);
+        }
         let half = stdout.len() / 2;
         send_shell_packet(stream, 1, &stdout[..half])?;
         return stream.flush();
     }
 
-    let (out_bytes, status, stderr) = match override_status {
-        Some(ov) => {
-            let bytes = if ov.truncate_stdout {
-                &stdout[..stdout.len() / 2]
-            } else {
-                stdout.as_slice()
-            };
-            (bytes, ov.status, ov.stderr)
+    if !batched {
+        let total_arg_bytes = records
+            .iter()
+            .fold(0usize, |sum, (cost, _)| sum.saturating_add(*cost));
+        if arg_limit.is_some_and(|limit| total_arg_bytes > limit) {
+            send_shell_packet(stream, 2, b"find: exec stat: Argument list too long\n")?;
+            send_shell_packet(stream, 3, &[126])?;
+            return stream.flush();
         }
-        None if exists => (stdout.as_slice(), 0, Vec::new()),
+        let mut stdout = Vec::new();
+        for (_, line) in records {
+            stdout.extend_from_slice(&line);
+        }
+        let (out_bytes, status, stderr) = match override_status {
+            Some(ov) => {
+                let bytes = if ov.truncate_stdout {
+                    &stdout[..stdout.len() / 2]
+                } else {
+                    stdout.as_slice()
+                };
+                (bytes, ov.status, ov.stderr)
+            }
+            None if exists => (stdout.as_slice(), 0, Vec::new()),
+            None => {
+                let mut msg = b"find: ".to_vec();
+                msg.extend_from_slice(root);
+                msg.extend_from_slice(b": No such file or directory\n");
+                (stdout.as_slice(), 1, msg)
+            }
+        };
+        if !out_bytes.is_empty() {
+            send_shell_packet(stream, 1, out_bytes)?;
+        }
+        if !stderr.is_empty() {
+            send_shell_packet(stream, 2, &stderr)?;
+        }
+        send_shell_packet(stream, 3, &[status])?;
+        return stream.flush();
+    }
+
+    let batches = group_listing_batches(records);
+    let truncate = override_status
+        .as_ref()
+        .is_some_and(|ov| ov.truncate_stdout);
+    if truncate {
+        let mut stdout = Vec::new();
+        for batch in batches {
+            stdout.extend_from_slice(&batch.stdout);
+        }
+        let half = stdout.len() / 2;
+        if half > 0 {
+            send_shell_packet(stream, 1, &stdout[..half])?;
+        }
+    } else {
+        let mut xargs_err: Option<Vec<u8>> = None;
+        for (i, batch) in batches.iter().enumerate() {
+            if let Some(bf) = batch_failure.as_ref().filter(|bf| i >= bf.after_batches) {
+                xargs_err = Some(bf.stderr.clone());
+                break;
+            }
+            if arg_limit.is_some_and(|limit| batch.arg_bytes > limit) {
+                xargs_err = Some(b"xargs: exec sh: Argument list too long\n".to_vec());
+                break;
+            }
+            send_shell_packet(stream, 1, &batch.stdout)?;
+        }
+        let xargs_err = xargs_err.or_else(|| batch_failure.map(|bf| bf.stderr));
+        if let Some(xerr) = xargs_err {
+            if !xerr.is_empty() {
+                send_shell_packet(stream, 2, &xerr)?;
+            }
+            let (status, ferr) = match override_status {
+                Some(ov) => (if ov.status > 1 { ov.status } else { 125 }, ov.stderr),
+                None => (125, Vec::new()),
+            };
+            if !ferr.is_empty() {
+                send_shell_packet(stream, 2, &ferr)?;
+            }
+            send_shell_packet(stream, 3, &[status])?;
+            return stream.flush();
+        }
+    }
+
+    let (status, stderr) = match override_status {
+        Some(ov) => (ov.status, ov.stderr),
+        None if exists => (0, Vec::new()),
         None => {
             let mut msg = b"find: ".to_vec();
             msg.extend_from_slice(root);
             msg.extend_from_slice(b": No such file or directory\n");
-            (stdout.as_slice(), 1, msg)
+            (1, msg)
         }
     };
-    if !out_bytes.is_empty() {
-        send_shell_packet(stream, 1, out_bytes)?;
-    }
     if !stderr.is_empty() {
         send_shell_packet(stream, 2, &stderr)?;
     }
@@ -1395,6 +1551,50 @@ mod tests {
             "content query --uri 'content://mms-sms/canonical-addresses' --user 0 --projection '_id' --sort '_id ASC'",
         );
         assert_eq!(out, "Row: 0 _id=1, address=+10000000001\n");
+    }
+
+    #[test]
+    fn parses_new_and_old_find_commands_and_rejects_changes() {
+        let wrap = |quoted: &[u8]| {
+            let mut cmd = FIND_PREFIX.to_vec();
+            cmd.extend_from_slice(quoted);
+            cmd.extend_from_slice(FIND_SUFFIX);
+            cmd
+        };
+        assert!(matches!(
+            parse_command(&wrap(b"'/storage/emulated/0'")),
+            Ok(ParsedCommand::Find(root)) if root == b"/storage/emulated/0"
+        ));
+        assert!(matches!(
+            parse_command(&wrap(b"'/storage/it'\\''s'")),
+            Ok(ParsedCommand::Find(root)) if root == b"/storage/it's"
+        ));
+        assert!(matches!(
+            parse_command(b"find '/storage/emulated/0' -type f -exec stat -c '//%s/%Y/%n' {} +"),
+            Ok(ParsedCommand::OldFind(root)) if root == b"/storage/emulated/0"
+        ));
+
+        let good = String::from_utf8(wrap(b"'/storage/emulated/0'")).unwrap();
+        let mutated = [
+            good.replace("-0 -r -s 65536", "-r -s 65536"),
+            good.replace("-0 -r -s 65536", "-0 -s 65536"),
+            good.replace("-s 65536", "-s 32768"),
+            good.replace("echo $? >&3; ", ""),
+            good.replace("exit 255", "exit 1"),
+            good.replace("[ $? -le 1 ]", "[ $? -le 0 ]"),
+            good.replace(" >&4", ""),
+            good.replace(" 3>&1", ""),
+            good.replace(" 4>&1", ""),
+            good.replace("exit 125", "exit 1"),
+            good.replace("${s:-255}", "${s:-0}"),
+            format!(" {good}"),
+            format!("{good} "),
+        ];
+        for bad in mutated {
+            assert!(parse_command(bad.as_bytes()).is_err(), "accepted: {bad}");
+        }
+        assert!(parse_command(&wrap(b"/storage/emulated/0")).is_err());
+        assert!(parse_command(&wrap(b"'/a' '/b'")).is_err());
     }
 
     #[test]

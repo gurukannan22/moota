@@ -1,12 +1,13 @@
 //! Lists the phone's shared storage, copies it, and checks every copy against the phone.
 
 use crate::adb::{quote, Error, Server, Sync, MAX_COMMAND, MAX_PATH};
+use crate::folder::{is_ascii_digits, put_in_place, write_json_atomic, FolderLock, Parts};
 use crate::kinds::{kind_of, Kind};
 use crate::names::{as_text, local_path, Taken};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -18,6 +19,9 @@ const BATCH_BYTES: u64 = 256 * 1024 * 1024;
 // Closes a batch after five seconds so a stop or an unplugged cable loses little
 // work, at the price of one more checksum call.
 const BATCH_TIME: Duration = Duration::from_secs(5);
+const LISTING_PREFIX: &[u8] = b"{ s=$( { { find ";
+const LISTING_SUFFIX: &[u8] =
+    br#" -type f -print0; echo $? >&3; } | xargs -0 -r -s 65536 sh -c 'stat -c "//%s/%Y/%n" "$@"; [ $? -le 1 ] || exit 255' sh >&4; } 3>&1 ); x=$?; } 4>&1; [ "${s:-255}" -gt 1 ] && exit "${s:-255}"; [ "$x" -eq 0 ] || exit 125; exit "$s""#;
 const SPACE_MARGIN: u64 = 512 * 1024 * 1024;
 const CATALOG: &str = "catalog.jsonl";
 const INFO_FILE: &str = "moota.json";
@@ -362,6 +366,23 @@ pub fn read_info(folder: &Path) -> Result<Option<BackupInfo>> {
     Ok(Some(info))
 }
 
+/// Builds the shell command that lists every regular file under `root`.
+///
+/// Names go in batches because a phone with many files can pass the kernel's limit.
+/// `find`'s own status travels on descriptor 3, since a pipeline only gives the last
+/// command's status. `sh` stands between `xargs` and `stat` because toybox's `xargs`
+/// returns 0 when the command it ran was killed; exiting 255 makes `xargs` give up.
+/// So `stat`'s ordinary complaints (status 1) are not in `xargs`' status, and any
+/// other `xargs` status means the listing is not complete.
+fn listing_command(root: &[u8]) -> Vec<u8> {
+    let mut command = LISTING_PREFIX.to_vec();
+    command.extend(quote(root));
+    // No path from find contains "//", so it marks the start of each record safely,
+    // even if a file name holds a line break.
+    command.extend(LISTING_SUFFIX);
+    command
+}
+
 pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
     let mut scan = Scan {
         roots: find_roots(server, serial)?,
@@ -370,11 +391,7 @@ pub fn scan(server: &Server, serial: &str) -> Result<Scan> {
     for (index, root) in scan.roots.iter().enumerate() {
         server.check_stopped()?;
         let is_sd = index > 0;
-        let mut command = b"find ".to_vec();
-        command.extend(quote(&root.path));
-        // No path from find contains "//", so it marks the start of each record safely,
-        // even if a file name holds a line break.
-        command.extend(b" -type f -exec stat -c '//%s/%Y/%n' {} +");
+        let command = listing_command(&root.path);
         let out = server.shell(serial, &command, server.command_quiet_limit())?;
         let complaints = String::from_utf8_lossy(&out.stderr);
         let complaints: Vec<_> = complaints
@@ -644,62 +661,6 @@ fn now_secs() -> Result<u64> {
         .as_secs())
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let data = serde_json::to_vec_pretty(value)?;
-    let parent = path
-        .parent()
-        .with_context(|| format!("{} has no parent folder", path.display()))?;
-    let name = path.file_name().and_then(OsStr::to_str).unwrap_or("file");
-    let pid = std::process::id();
-    let mut n = 0u64;
-    let (tmp_path, mut file) = loop {
-        let candidate = parent.join(format!(".{name}.{pid}.{n}.tmp"));
-        n += 1;
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let result = (|| -> Result<()> {
-        file.write_all(&data)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    result
-}
-
-/// Unlocks explicitly on drop so a descriptor briefly inherited by a child process
-/// cannot keep the backup folder locked after this run ends.
-struct FolderLock(File);
-
-impl FolderLock {
-    fn take(folder: &Path) -> Result<Self> {
-        let file = File::create(folder.join("in-use.lock"))
-            .with_context(|| format!("could not lock {}", folder.display()))?;
-        match fs4::fs_std::FileExt::try_lock_exclusive(&file) {
-            Ok(true) => Ok(FolderLock(file)),
-            Ok(false) => bail!("another backup is already writing to {}", folder.display()),
-            Err(e) => Err(e).with_context(|| format!("could not lock {}", folder.display())),
-        }
-    }
-}
-
-impl Drop for FolderLock {
-    fn drop(&mut self) {
-        let _ = fs4::fs_std::FileExt::unlock(&self.0);
-    }
-}
-
 struct Job<'a> {
     server: &'a Server,
     serial: &'a str,
@@ -709,15 +670,14 @@ struct Job<'a> {
     catalog: File,
     sync: Option<Sync>,
     stamp: String,
-    owned_parts: HashSet<PathBuf>,
-    next_part: u64,
+    parts: Parts,
     batch_time: Duration,
 }
 
 impl Drop for Job<'_> {
     fn drop(&mut self) {
         let _ = self.catalog.sync_data();
-        self.clean_unfinished();
+        self.parts.clean();
     }
 }
 
@@ -747,9 +707,7 @@ impl<'a> Job<'a> {
             .open(folder.join(CATALOG))?;
         // Ends a line that a crash may have cut short, so the next entry starts clean.
         catalog.write_all(b"\n")?;
-        let unfinished = folder.join("Unfinished");
-        fs::create_dir_all(&unfinished)?;
-        remove_leftover_parts(&unfinished)?;
+        let parts = Parts::open(folder)?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
             .as_secs()
@@ -763,8 +721,7 @@ impl<'a> Job<'a> {
             catalog,
             sync: None,
             stamp,
-            owned_parts: HashSet::new(),
-            next_part: 0,
+            parts,
             batch_time: BATCH_TIME,
         })
     }
@@ -838,7 +795,7 @@ impl<'a> Job<'a> {
             }
             progress(&tracker.snapshot());
         }
-        self.clean_unfinished();
+        self.parts.clean();
         Ok(())
     }
 
@@ -890,7 +847,7 @@ impl<'a> Job<'a> {
                 tracker.finish_file(file.size, todo.accounted);
                 continue;
             }
-            let (part, out) = self.create_part()?;
+            let (part, out) = self.parts.create().map_err(Error::Local)?;
             match self.fetch(file, out, tracker, &mut todo.accounted, progress, may_retry) {
                 Ok((sha256, size)) => pending.push(Pending {
                     file,
@@ -901,7 +858,7 @@ impl<'a> Job<'a> {
                 }),
                 Err(Error::Refused(reason)) => {
                     self.sync = None;
-                    let _ = self.delete_part(&part);
+                    let _ = self.parts.delete(&part);
                     report.failed.push(Problem {
                         path: as_text(&file.path),
                         reason,
@@ -927,7 +884,7 @@ impl<'a> Job<'a> {
                         tracker.finish_file(item.file.size, item.accounted);
                     }
                     Err(err) if is_local_path_too_long(&err) => {
-                        let _ = self.delete_part(&item.part);
+                        let _ = self.parts.delete(&item.part);
                         report.failed.push(Problem {
                             path: as_text(&item.file.path),
                             reason: "its path is too long to save on this computer; a backup folder with a shorter path may help".into(),
@@ -937,7 +894,7 @@ impl<'a> Job<'a> {
                     Err(err) => return Err(err),
                 }
             } else {
-                self.delete_part(&item.part)?;
+                self.parts.delete(&item.part)?;
                 if may_retry {
                     again.push(Todo {
                         file: item.file,
@@ -958,35 +915,6 @@ impl<'a> Job<'a> {
         }
         self.catalog.sync_data()?;
         Ok((again, taken_count))
-    }
-
-    fn create_part(&mut self) -> std::result::Result<(PathBuf, File), Error> {
-        let dir = self.folder.join("Unfinished");
-        loop {
-            let path = dir.join(format!("moota-{}.part", self.next_part));
-            self.next_part += 1;
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    self.owned_parts.insert(path.clone());
-                    return Ok((path, file));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(Error::Local(e)),
-            }
-        }
-    }
-
-    fn delete_part(&mut self, part: &Path) -> std::io::Result<()> {
-        self.owned_parts.remove(part);
-        fs::remove_file(part)
-    }
-
-    fn clean_unfinished(&mut self) {
-        for part in self.owned_parts.drain() {
-            let _ = fs::remove_file(part);
-        }
-        // Only succeeds when empty, so a user's own files in Unfinished are left alone.
-        let _ = fs::remove_dir(self.folder.join("Unfinished"));
     }
 
     fn fetch(
@@ -1060,50 +988,8 @@ impl<'a> Job<'a> {
             None => self.free_name(&local_path(&item.file.relative)),
         };
         let target = self.files_path(&local);
-        fs::create_dir_all(target.parent().expect("always inside Files"))?;
-        let moved_old = if target.exists() {
-            let old = free_older_path(self.folder, &self.stamp, &local)?;
-            let older_base = self.folder.join("Older versions");
-            let old_parent = old.parent().expect("always inside Older versions");
-            let created_dirs = created_older_dirs(&older_base, old_parent);
-            fs::create_dir_all(old_parent)?;
-            fs::rename(&target, &old)?;
-            Some((old, created_dirs))
-        } else {
-            None
-        };
-        if let Err(err) = fs::rename(&item.part, &target) {
-            let mut message = format!("could not save {}", target.display());
-            if let Some((old, created_dirs)) = moved_old {
-                // Use symlink_metadata so even a broken symlink at target is never overwritten.
-                let target_absent = matches!(
-                    fs::symlink_metadata(&target),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                );
-                if target_absent {
-                    match fs::rename(&old, &target) {
-                        Ok(()) => {
-                            for dir in created_dirs {
-                                let _ = fs::remove_dir(dir);
-                            }
-                        }
-                        Err(restore_err) => {
-                            message = format!(
-                                "{message} (could not restore the previous copy ({restore_err}); it is still at {})",
-                                old.display()
-                            );
-                        }
-                    }
-                } else {
-                    message = format!(
-                        "{message} (the previous copy is still at {})",
-                        old.display()
-                    );
-                }
-            }
-            return Err(err).context(message);
-        }
-        self.owned_parts.remove(&item.part);
+        put_in_place(self.folder, &self.stamp, &local, &item.part, &target)?;
+        self.parts.placed(&item.part);
         let entry = Entry {
             phone: key.clone(),
             local,
@@ -1147,17 +1033,6 @@ fn catalog_key(path: &[u8]) -> String {
     }
 }
 
-fn is_ascii_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_our_part_name(name: &OsStr) -> bool {
-    name.to_str()
-        .and_then(|s| s.strip_prefix("moota-"))
-        .and_then(|s| s.strip_suffix(".part"))
-        .is_some_and(is_ascii_digits)
-}
-
 fn is_our_json_temp_name(name: &OsStr) -> bool {
     let Some(text) = name.to_str() else {
         return false;
@@ -1197,50 +1072,12 @@ fn remove_leftover_json_temps(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_leftover_parts(dir: &Path) -> Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("could not read {}", dir.display())),
-    };
-    for entry in entries {
-        let entry = entry.with_context(|| format!("could not read {}", dir.display()))?;
-        if !is_our_part_name(&entry.file_name()) {
-            continue;
-        }
-        let path = entry.path();
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            fs::remove_file(&path)
-                .with_context(|| format!("could not remove leftover {}", path.display()))?;
-        }
-    }
-    Ok(())
-}
-
 fn is_local_path_too_long(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidFilename)
     })
-}
-
-/// Collects folders under "Older versions" (deepest first, down to the stamp folder)
-/// that do not yet exist, so a failed move can clean up only what it created.
-fn created_older_dirs(older_base: &Path, parent: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut cur = parent;
-    while cur != older_base && cur.starts_with(older_base) {
-        if cur.exists() {
-            break;
-        }
-        dirs.push(cur.to_path_buf());
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => break,
-        }
-    }
-    dirs
 }
 
 /// Builds one checksum shell command for a prefix of `files` that fits within `MAX_COMMAND`.
@@ -1261,64 +1098,6 @@ fn checksum_command(files: &[(&[u8], u64)]) -> (Vec<u8>, usize, u64) {
     }
     command.extend(b"; do sha256sum < \"$f\" || echo unreadable; done");
     (command, count, largest)
-}
-
-fn free_older_path(folder: &Path, stamp: &str, local: &str) -> Result<PathBuf> {
-    let base = folder.join("Older versions");
-    let mut n = 1u64;
-    loop {
-        let dir = if n == 1 {
-            stamp.to_string()
-        } else {
-            format!("{stamp} ({n})")
-        };
-        let mut candidate = base.join(dir);
-        candidate.extend(local.split('/'));
-        check_older_parents(folder, &candidate)?;
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => n += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "could not check for an older copy at {}",
-                        candidate.display()
-                    )
-                });
-            }
-        }
-    }
-}
-
-/// Checks each parent from `Older versions` down without following links so Windows and Mac
-/// fail the same way when a file or link sits in the path.
-fn check_older_parents(folder: &Path, candidate: &Path) -> Result<()> {
-    let Some(parent) = candidate.parent() else {
-        return Ok(());
-    };
-    let Ok(rel) = parent.strip_prefix(folder) else {
-        return Ok(());
-    };
-    let mut current = folder.to_path_buf();
-    for part in rel.components() {
-        current.push(part);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.is_dir() => continue,
-            Ok(_) => {
-                bail!(
-                    "could not save an older copy because {} is not a folder",
-                    current.display()
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("could not check for an older copy at {}", current.display())
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 fn batch_len(files: &[&PhoneFile]) -> usize {
@@ -1375,6 +1154,7 @@ pub fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn listing_survives_line_breaks_in_names() {
@@ -1409,61 +1189,6 @@ mod tests {
         assert!(listing_failure(1, 0, &["Permission denied"]).is_some());
         assert!(listing_failure(137, 3, &["Permission denied"]).is_some());
         assert!(listing_failure(143, 0, &[]).is_some());
-    }
-
-    #[test]
-    fn older_version_path_never_reuses_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = free_older_path(dir.path(), "100", "Internal storage/a.txt").unwrap();
-        assert_eq!(
-            first,
-            dir.path().join("Older versions/100/Internal storage/a.txt")
-        );
-        fs::create_dir_all(first.parent().unwrap()).unwrap();
-        fs::write(&first, b"v1").unwrap();
-        let second = free_older_path(dir.path(), "100", "Internal storage/a.txt").unwrap();
-        assert_eq!(
-            second,
-            dir.path()
-                .join("Older versions/100 (2)/Internal storage/a.txt")
-        );
-    }
-
-    #[test]
-    fn older_version_path_fails_when_folder_is_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("Older versions"), b"not a folder").unwrap();
-        assert!(free_older_path(dir.path(), "100", "Internal storage/a.txt").is_err());
-    }
-
-    #[test]
-    fn older_version_path_fails_when_middle_parent_is_a_file() {
-        // Older versions itself is a file (also verifies the error names the path).
-        let dir1 = tempfile::tempdir().unwrap();
-        let older = dir1.path().join("Older versions");
-        fs::write(&older, b"not a folder").unwrap();
-        let err1 = free_older_path(dir1.path(), "100", "Internal storage/a.txt").unwrap_err();
-        assert!(format!("{err1:#}").contains(&older.display().to_string()));
-
-        // A file in the middle of the path (stamp folder is a file).
-        let dir2 = tempfile::tempdir().unwrap();
-        let stamp_dir = dir2.path().join("Older versions").join("100");
-        fs::create_dir_all(stamp_dir.parent().unwrap()).unwrap();
-        fs::write(&stamp_dir, b"not a folder").unwrap();
-        let err2 = free_older_path(dir2.path(), "100", "Internal storage/a.txt").unwrap_err();
-        assert!(format!("{err2:#}").contains(&stamp_dir.display().to_string()));
-
-        // A deeper folder inside the path is a file.
-        let dir3 = tempfile::tempdir().unwrap();
-        let inner = dir3
-            .path()
-            .join("Older versions")
-            .join("100")
-            .join("Internal storage");
-        fs::create_dir_all(inner.parent().unwrap()).unwrap();
-        fs::write(&inner, b"not a folder").unwrap();
-        let err3 = free_older_path(dir3.path(), "100", "Internal storage/a.txt").unwrap_err();
-        assert!(format!("{err3:#}").contains(&inner.display().to_string()));
     }
 
     #[cfg(unix)]
@@ -1532,29 +1257,6 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_only_our_part_names() {
-        assert!(is_our_part_name(OsStr::new("moota-0.part")));
-        assert!(is_our_part_name(OsStr::new("moota-17.part")));
-        assert!(!is_our_part_name(OsStr::new("0")));
-        assert!(!is_our_part_name(OsStr::new("moota-.part")));
-        assert!(!is_our_part_name(OsStr::new("moota-x.part")));
-        assert!(!is_our_part_name(OsStr::new("moota-1.part.txt")));
-    }
-
-    #[test]
-    fn folder_lock_unlocks_even_when_a_clone_stays_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = FolderLock::take(dir.path()).unwrap();
-        let leaked = guard.0.try_clone().unwrap();
-        let err = FolderLock::take(dir.path()).err().unwrap();
-        assert!(format!("{err:#}").contains("another backup is already writing to"));
-        drop(guard);
-        let again = FolderLock::take(dir.path()).unwrap();
-        drop(again);
-        drop(leaked);
-    }
-
-    #[test]
     fn keep_restores_old_copy_when_moving_new_copy_fails() {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::new("127.0.0.1:1".parse().unwrap());
@@ -1566,9 +1268,9 @@ mod tests {
             kind: Kind::Documents,
             relative: "Internal storage/note.txt".into(),
         };
-        let part1 = dir.path().join("Unfinished/moota-0.part");
-        fs::write(&part1, b"one").unwrap();
-        job.owned_parts.insert(part1.clone());
+        let (part1, mut f) = job.parts.create().unwrap();
+        f.write_all(b"one").unwrap();
+        drop(f);
         job.keep(&Pending {
             file: &file,
             part: part1,
@@ -1606,9 +1308,9 @@ mod tests {
         assert!(!older.join(&job.stamp).exists());
         assert!(fs::read_dir(&older).map_or(true, |mut r| r.next().is_none()));
 
-        let part2 = dir.path().join("Unfinished/moota-1.part");
-        fs::write(&part2, b"two").unwrap();
-        job.owned_parts.insert(part2.clone());
+        let (part2, mut f) = job.parts.create().unwrap();
+        f.write_all(b"two").unwrap();
+        drop(f);
         job.keep(&Pending {
             file: &file,
             part: part2,
@@ -1904,9 +1606,9 @@ mod tests {
             relative: "Internal storage/note.txt".into(),
         };
 
-        let part = dir.path().join("Unfinished/moota-0.part");
-        fs::write(&part, b"one").unwrap();
-        job.owned_parts.insert(part.clone());
+        let (part, mut f) = job.parts.create().unwrap();
+        f.write_all(b"one").unwrap();
+        drop(f);
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let err = job
@@ -2315,5 +2017,214 @@ mod tests {
         assert!(counts.contains(&1), "expected 1 in {counts:?}");
         assert!(counts.contains(&2), "expected 2 in {counts:?}");
         assert!(counts.contains(&3), "expected 3 in {counts:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod listing_command_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+
+    fn write_tool(bin: &Path, name: &str, body: &str) {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    fn write_stat(bin: &Path, log: Option<&Path>, extra: &str) {
+        let mut body = String::from("shift 2\n");
+        if let Some(log) = log {
+            let quoted = String::from_utf8(quote(log.as_os_str().as_bytes())).unwrap();
+            body.push_str(&format!("printf 'batch\\n' >> {quoted}\n"));
+        }
+        body.push_str("for f in \"$@\"; do\n  printf '//3/17/%s\\n' \"$f\"\ndone\n");
+        body.push_str(extra);
+        write_tool(bin, "stat", &body);
+    }
+
+    fn run_listing(root: &Path, bin: &Path) -> Output {
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path_env = std::env::join_paths(
+            std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
+        )
+        .unwrap();
+        let cmd = OsString::from_vec(listing_command(root.as_os_str().as_bytes()));
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .env("PATH", path_env)
+            .output()
+            .unwrap()
+    }
+
+    fn parsed_paths(stdout: &[u8], root: &Path) -> Vec<Vec<u8>> {
+        let root = Root {
+            path: root.as_os_str().as_bytes().to_vec(),
+            label: "Internal storage".into(),
+        };
+        let mut files = Vec::new();
+        parse_listing(stdout, &root, &mut files).unwrap();
+        for file in &files {
+            assert_eq!((file.size, file.modified), (3, 17));
+        }
+        files.into_iter().map(|f| f.path).collect()
+    }
+
+    #[test]
+    fn handles_awkward_names_and_root_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dir's name");
+        let bin = tempfile::tempdir().unwrap();
+        fs::create_dir_all(&root).unwrap();
+        write_stat(bin.path(), None, "");
+
+        let names = [
+            "line1\nline2.txt",
+            "it's \"quoted\".txt",
+            "with space.txt",
+            "-dash.txt",
+            "$HOME.txt",
+            "back\\slash.txt",
+        ];
+        let mut expected = HashSet::new();
+        for name in names {
+            let path = root.join(name);
+            fs::write(&path, b"abc").unwrap();
+            expected.insert(path.as_os_str().as_bytes().to_vec());
+        }
+
+        let out = run_listing(&root, bin.path());
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let got = parsed_paths(&out.stdout, &root);
+        assert_eq!(got.len(), expected.len());
+        let got_set: HashSet<Vec<u8>> = got.into_iter().collect();
+        assert_eq!(got_set, expected);
+    }
+
+    #[test]
+    fn splits_many_long_names_into_multiple_batches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let log_dir = tempfile::tempdir().unwrap();
+        let log = log_dir.path().join("batches.log");
+        write_stat(bin.path(), Some(&log), "");
+
+        let pad = "a".repeat(80);
+        let mut expected = HashSet::new();
+        for i in 0..3_000 {
+            let path = tmp.path().join(format!("long_name_{i:04}_{pad}.txt"));
+            fs::write(&path, b"abc").unwrap();
+            expected.insert(path.as_os_str().as_bytes().to_vec());
+        }
+
+        let out = run_listing(tmp.path(), bin.path());
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let batches = fs::read_to_string(&log).unwrap().lines().count();
+        assert!(batches > 1, "expected multiple batches, got {batches}");
+        let got = parsed_paths(&out.stdout, tmp.path());
+        assert_eq!(got.len(), expected.len());
+        let got_set: HashSet<Vec<u8>> = got.into_iter().collect();
+        assert_eq!(got_set, expected);
+    }
+
+    #[test]
+    fn handles_empty_and_missing_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let log = bin.path().join("stat.log");
+        write_stat(bin.path(), Some(&log), "");
+
+        let empty = run_listing(tmp.path(), bin.path());
+        assert_eq!(empty.status.code(), Some(0));
+        assert!(empty.stdout.is_empty());
+        assert!(empty.stderr.is_empty());
+        assert!(!log.exists(), "stat must not run for an empty folder");
+
+        let missing = run_listing(&tmp.path().join("does-not-exist"), bin.path());
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(missing.stdout.is_empty());
+        assert!(!missing.stderr.is_empty());
+        assert!(!log.exists());
+    }
+
+    #[test]
+    fn stat_status_one_keeps_records_and_complaint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("one.txt");
+        fs::write(&file, b"abc").unwrap();
+        write_stat(bin.path(), None, "printf 'stat: refused\\n' >&2\nexit 1");
+
+        let out = run_listing(tmp.path(), bin.path());
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "stat: refused\n");
+        assert_eq!(
+            parsed_paths(&out.stdout, tmp.path()),
+            vec![file.as_os_str().as_bytes().to_vec()]
+        );
+    }
+
+    #[test]
+    fn killed_stat_reports_status_above_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("one.txt"), b"abc").unwrap();
+        write_stat(bin.path(), None, "kill -9 $$");
+
+        let out = run_listing(tmp.path(), bin.path());
+        assert!(
+            matches!(out.status.code(), Some(code) if code > 1),
+            "status: {:?}",
+            out.status
+        );
+    }
+
+    #[test]
+    fn failing_find_reports_status_above_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        write_stat(bin.path(), None, "");
+
+        for ending in ["kill -9 $$", "exit 3"] {
+            write_tool(
+                bin.path(),
+                "find",
+                &format!("printf '%s\\0' '/fake/one'\n{ending}"),
+            );
+            let out = run_listing(tmp.path(), bin.path());
+            assert!(
+                matches!(out.status.code(), Some(code) if code > 1),
+                "ending {ending} gave status {:?}",
+                out.status
+            );
+            assert_eq!(out.stdout, b"//3/17//fake/one\n");
+        }
+    }
+
+    #[test]
+    fn failing_xargs_reports_status_above_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("one.txt"), b"abc").unwrap();
+        write_stat(bin.path(), None, "");
+
+        for ending in ["exit 1", "kill -9 $$", "exit 127"] {
+            write_tool(bin.path(), "xargs", &format!("cat >/dev/null\n{ending}"));
+            let out = run_listing(tmp.path(), bin.path());
+            assert!(
+                matches!(out.status.code(), Some(code) if code > 1),
+                "ending {ending} gave status {:?}",
+                out.status
+            );
+            assert!(out.stdout.is_empty());
+        }
     }
 }
