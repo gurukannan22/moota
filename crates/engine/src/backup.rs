@@ -2334,7 +2334,16 @@ mod listing_command_tests {
             model: Some(phone.model().into()),
         };
         let current = scan(&server, &dev.serial).unwrap();
-        run(&server, &dev, &current, &Kind::ALL, folder, &mut |_| {}).unwrap()
+        run(
+            &server,
+            &dev,
+            &current,
+            &Kind::ALL,
+            &[],
+            folder,
+            &mut |_| {},
+        )
+        .unwrap()
     }
 
     fn merge_fake_duplicates(folder: &Path) {
