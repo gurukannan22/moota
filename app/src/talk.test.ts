@@ -36,6 +36,13 @@ const baseReport: BackupReport = {
   failed: [],
   refused: [],
   skipped: [],
+  personal: [
+    { kind: "messages", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "contacts", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "calls", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "calendar", saved: 0, attachments: 0, refused: null, problems: [] },
+  ],
+  personalLeftOut: [],
   folder: "/backup",
 };
 
@@ -170,6 +177,7 @@ describe("stageOf", () => {
           scan: baseScan,
           destination: { folder: "/backup", freeBytes: 1000, lastBackup: null },
           selected: ["photos"],
+          selectedPersonal: [],
           error: null,
         },
         false,
@@ -189,6 +197,7 @@ describe("stageOf", () => {
           },
           destination: { folder: "/backup", freeBytes: 1000, lastBackup: null },
           selected: [],
+          selectedPersonal: [],
           error: null,
         },
         false,
@@ -212,6 +221,7 @@ describe("stageOf", () => {
           phone,
           folder: "/backup",
           kinds: ["photos"],
+          personal: [],
           progress: baseProgress,
           pausing: true,
         },
@@ -225,6 +235,7 @@ describe("stageOf", () => {
           phone,
           folder: "/backup",
           kinds: ["photos"],
+          personal: [],
           progress: null,
           pausing: false,
         },
@@ -239,6 +250,7 @@ describe("stageOf", () => {
             phone,
             folder: "/backup",
             kinds: [kind],
+            personal: [],
             progress: { ...baseProgress, kind },
             pausing: false,
           },
@@ -254,6 +266,7 @@ describe("stageOf", () => {
           phone,
           folder: "/backup",
           kinds: ["photos"],
+          personal: [],
           progress: baseProgress,
         },
         false,
@@ -267,6 +280,7 @@ describe("stageOf", () => {
           phone,
           folder: "/backup",
           kinds: ["photos"],
+          personal: [],
           progress: baseProgress,
           status: { state: "unauthorized" },
         },
@@ -280,6 +294,7 @@ describe("stageOf", () => {
           phone,
           folder: "/backup",
           kinds: ["photos"],
+          personal: [],
           progress: baseProgress,
           status: null,
         },
@@ -293,12 +308,33 @@ describe("stageOf", () => {
           phone,
           folder: "/backup",
           kinds: ["photos"],
+          personal: [],
           progress: baseProgress,
           status: { state: "offline" },
         },
         false,
       ),
     ).toBe("unplugged");
+  });
+
+  it("maps each personal progress kind to its exact saving stage", () => {
+    const stages = [
+      ["messages", "savingMessages"],
+      ["contacts", "savingContacts"],
+      ["calls", "savingCalls"],
+      ["calendar", "savingCalendar"],
+    ] as const;
+    for (const [kind, expected] of stages) {
+      expect(stageOf({
+        step: "copying",
+        phone,
+        folder: "/backup",
+        kinds: ["photos"],
+        personal: [kind],
+        progress: { ...baseProgress, kind: "photos", personal: { kind } },
+        pausing: false,
+      }, false)).toBe(expected);
+    }
   });
 
   it("maps finished so someLeft refuses allPacked and beats nothingNew", () => {
@@ -376,6 +412,17 @@ describe("stageOf", () => {
       ),
     ).toBe("nothingFound");
 
+    for (const alreadyHad of [5, 0]) {
+      const personalSaved = {
+        ...baseReport,
+        copied: 0,
+        copiedBytes: 0,
+        alreadyHad,
+        personal: baseReport.personal.map((item) => item.kind === "contacts" ? { ...item, saved: 1 } : item),
+      };
+      expect(stageOf({ step: "finished", phone, report: personalSaved }, false)).toBe("allPacked");
+    }
+
     expect(
       stageOf(
         {
@@ -383,6 +430,7 @@ describe("stageOf", () => {
           phone,
           folder: "/backup",
           kinds: ["photos"],
+          personal: [],
           error: { code: "failed", message: "boom" },
         },
         false,
@@ -392,6 +440,21 @@ describe("stageOf", () => {
 });
 
 describe("poseOf", () => {
+  it("uses the documents pose during personal progress even when file progress is photos", () => {
+    const state: FlowState = {
+      step: "copying",
+      phone,
+      folder: "/backup",
+      kinds: ["photos"],
+      personal: ["contacts"],
+      progress: { ...baseProgress, kind: "photos", personal: { kind: "contacts" } },
+      pausing: true,
+    };
+    expect(poseOf(state, "savingContacts")).toBe("documents");
+    // Pausing keeps the pose of the work, so only the progress can tell it apart here.
+    expect(poseOf(state, "pausing")).toBe("documents");
+  });
+
   it("keeps the copying kind pose or uses looking when progress is null", () => {
     expect(
       poseOf(
@@ -400,6 +463,7 @@ describe("poseOf", () => {
           phone,
           folder: "/backup",
           kinds: ["videos"],
+          personal: [],
           progress: { ...baseProgress, kind: "videos" },
           pausing: true,
         },
@@ -414,6 +478,7 @@ describe("poseOf", () => {
           phone,
           folder: "/backup",
           kinds: ["videos"],
+          personal: [],
           progress: null,
           pausing: true,
         },

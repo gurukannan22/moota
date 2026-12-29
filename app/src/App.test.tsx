@@ -137,6 +137,13 @@ const cleanReport: BackupReport = {
   failed: [],
   refused: [],
   skipped: [],
+  personal: [
+    { kind: "messages", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "contacts", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "calls", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "calendar", saved: 0, attachments: 0, refused: null, problems: [] },
+  ],
+  personalLeftOut: [],
   folder: "/Users/me/Moota/Pixel 8",
 };
 

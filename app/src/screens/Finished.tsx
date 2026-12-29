@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import type { BackupReport } from "../api";
+import type { BackupReport, PersonalKind, PersonalResult } from "../api";
 import { Bubble } from "../parts/Bubble";
 import { Button } from "../parts/Button";
 import { Mascot } from "../parts/Mascot";
 import type { Talk } from "../talk";
+import { hasFileProblems, hasSomethingLeft } from "../report";
 import {
   formatBytes,
   formatCount,
@@ -27,14 +28,47 @@ export function finishedHeading(report: BackupReport): string {
   if (!report.finished) {
     return "The backup did not finish";
   }
-  const hasAnyLeft =
-    report.failed.length > 0 ||
-    report.refused.length > 0 ||
-    report.skipped.length > 0 ||
-    report.leftOut.length > 0;
-  return hasAnyLeft
+  if (!hasSomethingLeft(report)) return "Your files are backed up";
+  return hasFileProblems(report)
     ? "Backed up, except for some files"
-    : "Your files are backed up";
+    : "Backed up, except for some things";
+}
+
+const PERSONAL_LABELS: Record<PersonalKind, string> = {
+  messages: "messages",
+  contacts: "contacts",
+  calls: "call history",
+  calendar: "calendar",
+};
+
+function savedPersonalLine(result: PersonalResult): string {
+  const count = result.saved ?? 0;
+  const labels = {
+    messages: ["message", "messages"],
+    contacts: ["contact", "contacts"],
+    calls: ["call", "calls"],
+    calendar: ["calendar event", "calendar events"],
+  } as const;
+  const [singular, plural] = labels[result.kind];
+  if (count === 0) {
+    const empty = {
+      messages: "No messages found",
+      contacts: "No contacts found",
+      calls: "No calls found",
+      calendar: "No calendar events found",
+    } as const;
+    return empty[result.kind];
+  }
+  const saved = `${NUMBER_FORMAT.format(count)} ${count === 1 ? singular : plural} saved`;
+  if (result.kind !== "messages" || result.attachments === 0) return saved;
+  const attachments = result.attachments;
+  return `${saved}, with ${NUMBER_FORMAT.format(attachments)} ${attachments === 1 ? "picture or other attachment" : "pictures and other attachments"}`;
+}
+
+function sentenceList(items: readonly string[]): string {
+  if (items.length < 2) return items[0] ?? "";
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 }
 
 interface ReportGroupProps<T> {
@@ -95,7 +129,28 @@ export function Finished({
     report.copied === 0 &&
     report.alreadyHad > 0 &&
     report.failed.length === 0 &&
-    report.skipped.length === 0;
+    report.skipped.length === 0 &&
+    !report.personal.some((item) => (item.saved ?? 0) > 0);
+  const personal = report.personal;
+  const leftOutPersonal = report.personalLeftOut;
+  const missingPersonal = new Set<PersonalKind>();
+  const validSaved = new Set(personal
+    .filter((item) => item.saved !== null && item.refused === null)
+    .map((item) => item.kind));
+  for (const kind of ["messages", "contacts", "calls", "calendar"] as const) {
+    if (!validSaved.has(kind)) missingPersonal.add(kind);
+  }
+  const missingLabels = (["messages", "contacts", "calls", "calendar"] as const)
+    .filter((kind) => missingPersonal.has(kind))
+    .map((kind) => PERSONAL_LABELS[kind]);
+  const savedMessages = personal.some((item) => item.kind === "messages" && item.saved !== null && item.saved > 0 && item.refused === null);
+  const refusedPersonal = personal.filter((item) => item.refused !== null || item.saved === null);
+  const noticeSentences = [
+    missingLabels.length > 0 ? `This backup does not include ${sentenceList(missingLabels)}.` : null,
+    "Data kept inside apps, such as WhatsApp chats Android does not share, is not included.",
+    savedMessages ? "Drafts and picture messages never downloaded are not included." : null,
+    "Keep the phone as it is until you have moved what is missing.",
+  ].filter((sentence): sentence is string => sentence !== null);
 
   const handleOpenFolder = () => {
     if (opening) {
@@ -157,14 +212,21 @@ export function Finished({
               {formatCount(report.alreadyHad, "file", "files")} already there
             </p>
           ) : null}
+          {personal.filter((item) => item.saved !== null && item.refused === null).map((item) => (
+            <p className={styles.stat} key={item.kind}>{savedPersonalLine(item)}</p>
+          ))}
           <p className={styles.folder}>{report.folder}</p>
         </div>
 
         <p className={styles.notice}>
-          This backup does not include messages, call history, or data kept
-          inside apps, such as WhatsApp chats Android does not share. Keep the
-          phone as it is until you have moved those.
+          {noticeSentences.join(" ")}
         </p>
+
+        {refusedPersonal.map((item) => (
+          <p className={styles.notice} key={`${item.kind}-refused`}>
+            Moota could not read your {PERSONAL_LABELS[item.kind]}. {item.kind === "calendar" || item.kind === "calls" ? "It is" : "They are"} not in this backup.
+          </p>
+        ))}
 
         <ReportGroup
           title={`Storage Moota could not read (${NUMBER_FORMAT.format(report.skipped.length)})`}
@@ -172,6 +234,16 @@ export function Finished({
           keyFor={(path, index) => `${path}-${index}`}
           renderItem={(path) => path}
         />
+
+        {personal.filter((item) => item.problems.length > 0).map((item) => (
+          <ReportGroup
+            key={`${item.kind}-problems`}
+            title={`Problems saving ${PERSONAL_LABELS[item.kind]}`}
+            items={item.problems}
+            keyFor={(problem, index) => `${item.kind}-${index}-${problem}`}
+            renderItem={(problem) => problem}
+          />
+        ))}
 
         <ReportGroup
           title={`Could not copy (${formatCount(report.failed.length, "file", "files")})`}
@@ -186,6 +258,15 @@ export function Finished({
             </div>
           )}
         />
+
+        {leftOutPersonal.length > 0 ? (
+          <ReportGroup
+            title="You left these out"
+            items={leftOutPersonal}
+            keyFor={(kind) => kind}
+            renderItem={(kind) => PERSONAL_LABELS[kind]}
+          />
+        ) : null}
 
         <ReportGroup
           title={`Kept private by Android (${formatCount(report.refused.length, "place", "places")})`}

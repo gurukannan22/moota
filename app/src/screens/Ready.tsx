@@ -3,6 +3,7 @@ import type {
   AppError,
   Destination,
   Kind,
+  PersonalKind,
   PhoneInfo,
   ScanResult,
 } from "../api";
@@ -26,12 +27,16 @@ export interface ReadyProps {
   scan: ScanResult;
   destination: Destination;
   selected: Kind[];
+  selectedPersonal: PersonalKind[];
   error: AppError | null;
   talk: Talk;
   onToggleKind: (kind: Kind) => void;
+  onTogglePersonalKind: (kind: PersonalKind) => void;
   onChooseFolder: () => void;
   onStartBackup: () => void;
 }
+
+const PERSONAL_KINDS: PersonalKind[] = ["messages", "contacts", "calls", "calendar"];
 
 function formatKindCount(kind: Kind, count: number): string {
   switch (kind) {
@@ -54,9 +59,11 @@ export function Ready({
   scan,
   destination,
   selected,
+  selectedPersonal,
   error,
   talk,
   onToggleKind,
+  onTogglePersonalKind,
   onChooseFolder,
   onStartBackup,
 }: ReadyProps) {
@@ -68,9 +75,9 @@ export function Ready({
     .filter((item) => selectedSet.has(item.kind))
     .reduce((sum, item) => sum + item.bytes, 0);
   const allSelected =
-    available.length > 0 &&
-    available.every((item) => selectedSet.has(item.kind));
-  const noneSelected = selected.length === 0;
+    available.every((item) => selectedSet.has(item.kind)) &&
+    PERSONAL_KINDS.every((kind) => selectedPersonal.includes(kind));
+  const noneSelected = selected.length === 0 && selectedPersonal.length === 0;
   const notEnoughSpace = !noneSelected && selectedBytes > destination.freeBytes;
 
   const headingText = phone.model
@@ -128,6 +135,29 @@ export function Ready({
           </div>
         )}
 
+        <h2 className={styles.personalHeading}>Personal information</h2>
+        <p className={styles.personalNote}>Moota reads these from the phone and saves them in your backup folder.</p>
+        <div className={styles.personalTiles} role="group" aria-label="Personal information">
+          {([
+            ["messages", "Messages"],
+            ["contacts", "Contacts"],
+            ["calls", "Call history"],
+            ["calendar", "Calendar"],
+          ] as const).map(([kind, label]) => (
+            <label key={kind} className={styles.tile}>
+              <input
+                type="checkbox"
+                className={styles.checkbox}
+                checked={selectedPersonal.includes(kind)}
+                onChange={() => onTogglePersonalKind(kind)}
+              />
+              <span className={styles.tileText}>
+                <span className={styles.tileName}>{label}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+
         <div className={styles.destination}>
           <div className={styles.destinationInfo}>
             <span className={styles.destinationLabel}>Save to</span>
@@ -184,8 +214,8 @@ export function Ready({
 
       <div className={styles.footer}>
         <div className={styles.footerNote}>
-          {!nothingFound && noneSelected ? (
-            <p id={hintId}>Choose at least one kind of file to back up.</p>
+          {noneSelected ? (
+            <p id={hintId}>Choose at least one kind to back up.</p>
           ) : notEnoughSpace ? (
             <p className={styles.warning}>
               There may not be enough free space for everything selected. Files
@@ -195,8 +225,8 @@ export function Ready({
         </div>
         <Button
           variant="primary"
-          disabled={nothingFound || noneSelected}
-          aria-describedby={nothingFound || noneSelected ? hintId : undefined}
+          disabled={noneSelected}
+          aria-describedby={noneSelected ? hintId : undefined}
           onClick={onStartBackup}
         >
           {allSelected ? "Back up everything" : "Back up selected"}

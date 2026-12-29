@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { Destination, Kind, ScanResult } from "../api";
+import type { Destination, Kind, PersonalKind, ScanResult } from "../api";
 import type { Talk } from "../talk";
 import { TALK, talkLines } from "../words";
 import { Ready } from "./Ready";
@@ -40,9 +40,11 @@ const baseDestination: Destination = {
   },
 };
 
-function readyHandlers() {
+function readyHandlers(selectedPersonal: PersonalKind[] = ["messages", "contacts", "calls", "calendar"]) {
   return {
+    selectedPersonal,
     onToggleKind: vi.fn<(kind: Kind) => void>(),
+    onTogglePersonalKind: vi.fn(),
     onChooseFolder: vi.fn<() => void>(),
     onStartBackup: vi.fn<() => void>(),
   };
@@ -103,9 +105,52 @@ describe("Ready", () => {
     expect(handlers.onStartBackup).toHaveBeenCalledTimes(1);
   });
 
+  it("names personal checkboxes and toggles them by keyboard", () => {
+    const onTogglePersonalKind = vi.fn();
+    render(<Ready phone={baseScan.phone} scan={baseScan} destination={baseDestination}
+      selected={["photos", "videos"]} selectedPersonal={["messages", "contacts", "calls", "calendar"]}
+      error={null} talk={readyTalk} onToggleKind={vi.fn()} onTogglePersonalKind={onTogglePersonalKind}
+      onChooseFolder={vi.fn()} onStartBackup={vi.fn()} />);
+    const messages = screen.getByRole("checkbox", { name: "Messages" });
+    expect(screen.getByRole("checkbox", { name: "Contacts" })).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "Call history" })).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "Calendar" })).toBeTruthy();
+    messages.focus();
+    fireEvent.keyDown(messages, { key: " " });
+    fireEvent.click(messages);
+    expect(onTogglePersonalKind).toHaveBeenCalledWith("messages");
+  });
+
+  it("checks only Contacts when only contacts are selected", () => {
+    render(<Ready phone={baseScan.phone} scan={baseScan} destination={baseDestination}
+      selected={[]} selectedPersonal={["contacts"]} error={null} talk={readyTalk}
+      onToggleKind={vi.fn()} onTogglePersonalKind={vi.fn()} onChooseFolder={vi.fn()} onStartBackup={vi.fn()} />);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Contacts" }).checked).toBe(true);
+    for (const label of ["Messages", "Call history", "Calendar"]) {
+      expect(screen.getByRole<HTMLInputElement>("checkbox", { name: label }).checked).toBe(false);
+    }
+  });
+
+  it("labels the personal choices group and explains where they are saved", () => {
+    render(<Ready phone={baseScan.phone} scan={baseScan} destination={baseDestination}
+      selected={[]} selectedPersonal={[]} error={null} talk={readyTalk}
+      onToggleKind={vi.fn()} onTogglePersonalKind={vi.fn()} onChooseFolder={vi.fn()} onStartBackup={vi.fn()} />);
+    expect(screen.getByRole("group", { name: "Personal information" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Personal information" })).toBeTruthy();
+    expect(screen.getByText("Moota reads these from the phone and saves them in your backup folder.")).toBeTruthy();
+  });
+
+  it("only says Back up everything when every file and personal tile is selected", () => {
+    render(<Ready phone={baseScan.phone} scan={baseScan} destination={baseDestination}
+      selected={[]} selectedPersonal={["messages", "contacts", "calls"]} error={null} talk={readyTalk}
+      onToggleKind={vi.fn()} onTogglePersonalKind={vi.fn()} onChooseFolder={vi.fn()} onStartBackup={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Back up selected" })).toBeTruthy();
+  });
+
   it("uses plural wording for multiple refused places", () => {
     render(
       <Ready
+        {...readyHandlers(["contacts"])}
         phone={baseScan.phone}
         scan={{
           ...baseScan,
@@ -119,7 +164,6 @@ describe("Ready", () => {
         selected={["photos", "videos"]}
         error={null}
         talk={readyTalk}
-        {...readyHandlers()}
       />,
     );
 
@@ -140,7 +184,7 @@ describe("Ready", () => {
         selected={["photos"]}
         error={null}
         talk={readyTalk}
-        {...readyHandlers()}
+        {...readyHandlers(["contacts"])}
       />,
     );
 
@@ -155,9 +199,10 @@ describe("Ready", () => {
     ).toBeTruthy();
   });
 
-  it("shows empty message and disables main button when no files are found", () => {
+  it("shows the file-only empty message and allows personal backup when no files are found", () => {
     render(
       <Ready
+        {...readyHandlers(["contacts"])}
         phone={baseScan.phone}
         scan={{
           ...baseScan,
@@ -171,25 +216,25 @@ describe("Ready", () => {
         selected={[]}
         error={null}
         talk={emptyTalk}
-        {...readyHandlers()}
       />,
     );
 
-    const emptyText = screen.getByText(
+    screen.getByText(
       "Moota found no files to back up on this phone.",
     );
     expect(
       screen.queryByText("Choose at least one kind of file to back up."),
     ).toBeNull();
     const button = screen.getByRole("button", { name: "Back up selected" });
-    expect(button.hasAttribute("disabled")).toBe(true);
-    expect(button.getAttribute("aria-describedby")).toBe(emptyText.id);
-    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(button.hasAttribute("disabled")).toBe(false);
+    expect(button.getAttribute("aria-describedby")).toBeNull();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(4);
   });
 
   it("keeps the skipped storage notice visible when no files are found", () => {
     render(
       <Ready
+        {...readyHandlers([])}
         phone={baseScan.phone}
         scan={{
           ...baseScan,
@@ -203,7 +248,6 @@ describe("Ready", () => {
         selected={[]}
         error={null}
         talk={emptyTalk}
-        {...readyHandlers()}
       />,
     );
 
@@ -241,13 +285,13 @@ describe("Ready", () => {
   it("disables the main button and says why when no kind is selected", () => {
     render(
       <Ready
+        {...readyHandlers([])}
         phone={baseScan.phone}
         scan={baseScan}
         destination={baseDestination}
         selected={[]}
         error={null}
         talk={readyTalk}
-        {...readyHandlers()}
       />,
     );
 
@@ -256,7 +300,7 @@ describe("Ready", () => {
     const reasonId = button.getAttribute("aria-describedby");
     expect(reasonId).not.toBeNull();
     expect(
-      screen.getByText("Choose at least one kind of file to back up.").id,
+      screen.getByText("Choose at least one kind to back up.").id,
     ).toBe(reasonId);
   });
 

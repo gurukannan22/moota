@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { FlowState } from "./flow";
 import type { MascotPose } from "./parts/Mascot";
 import { TALK, type Stage } from "./words";
+import { hasSomethingLeft } from "./report";
 
 export const JUST_CONNECTED_MS = 1600;
 
@@ -45,6 +46,14 @@ export function stageOf(state: FlowState, justConnected: boolean): Stage {
       if (state.progress === null) {
         return "workingOut";
       }
+      if (state.progress.personal !== undefined) {
+        return ({
+          messages: "savingMessages",
+          contacts: "savingContacts",
+          calls: "savingCalls",
+          calendar: "savingCalendar",
+        } as const)[state.progress.personal.kind];
+      }
       return state.progress.kind;
     case "paused":
       return "paused";
@@ -56,18 +65,13 @@ export function stageOf(state: FlowState, justConnected: boolean): Stage {
       if (!state.report.finished) {
         return "notFinished";
       }
-      const hasLeft =
-        state.report.failed.length > 0 ||
-        state.report.refused.length > 0 ||
-        state.report.skipped.length > 0 ||
-        state.report.leftOut.length > 0;
-      if (hasLeft) {
+      if (hasSomethingLeft(state.report)) {
         return "someLeft";
       }
-      if (state.report.copied === 0 && state.report.alreadyHad > 0) {
+      if (state.report.copied === 0 && state.report.alreadyHad > 0 && !state.report.personal.some((item) => (item.saved ?? 0) > 0)) {
         return "nothingNew";
       }
-      if (state.report.copied === 0 && state.report.alreadyHad === 0) {
+      if (state.report.copied === 0 && state.report.alreadyHad === 0 && !state.report.personal.some((item) => (item.saved ?? 0) > 0)) {
         return "nothingFound";
       }
       return "allPacked";
@@ -83,6 +87,7 @@ export function poseOf(state: FlowState, stage: Stage): MascotPose {
     return pose;
   }
   if (state.step === "copying" && state.progress !== null) {
+    if (state.progress.personal !== undefined) return "documents";
     return state.progress.kind;
   }
   return "looking";

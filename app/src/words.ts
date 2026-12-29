@@ -20,6 +20,10 @@ export type Stage =
   | "videos"
   | "music"
   | "documents"
+  | "savingMessages"
+  | "savingContacts"
+  | "savingCalls"
+  | "savingCalendar"
   | "chats"
   | "other"
   | "pausing"
@@ -138,6 +142,10 @@ export const TALK: Record<Stage, TalkEntry> = {
     pose: "documents",
     lines: ["Glasses on. I'm packing your documents."],
   },
+  savingMessages: { pose: "documents", lines: ["I'm saving your messages.", "Your messages are going into the backup."] },
+  savingContacts: { pose: "documents", lines: ["I'm saving your contacts.", "Your contacts are coming with me."] },
+  savingCalls: { pose: "documents", lines: ["I'm saving your call history.", "Your recent calls are coming with me."] },
+  savingCalendar: { pose: "documents", lines: ["I'm saving your calendar.", "Your events are coming with me."] },
   chats: {
     pose: "chats",
     lines: ["I'm packing chat photos and voice notes."],
@@ -313,6 +321,15 @@ export function copyingWords(kind: Kind): string {
       return "Copying chats and voice notes";
     case "other":
       return "Copying other files";
+  }
+}
+
+export function personalCopyingWords(kind: "messages" | "contacts" | "calls" | "calendar"): string {
+  switch (kind) {
+    case "messages": return "Saving your messages";
+    case "contacts": return "Saving your contacts";
+    case "calls": return "Saving your call history";
+    case "calendar": return "Saving your calendar";
   }
 }
 

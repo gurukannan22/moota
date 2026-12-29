@@ -152,7 +152,7 @@ from Rust only (no dialog permissions are granted to the web page).
 | `phone_status` | `noTool`, `noPhone`, `unauthorized`, `offline`, `several` or `ready` with the phone |
 | `download_tool` | Done, with `tool-progress` events `{ doneBytes, totalBytes }` |
 | `scan_phone(serial)` | `{ phone, kinds, files, bytes, refused, skipped }` |
-| `start_backup(serial, folder, kinds)` | Report plus `folder`; personal kinds are left out until the screens show them |
+| `start_backup(serial, folder, choices)` | Report plus `folder`; `choices` contains `kinds` and `personal` |
 | `stop_job` | Stops safely; the next run carries on |
 | `suggest_folder(serial, model)` | `Destination` under `<home>/Moota/<model>` without creating it |
 | `choose_folder` | Folder path from the system picker, or `null` when cancelled |
@@ -191,16 +191,26 @@ from phone to laptop, in the outfit for the kind of file being copied (`assets/m
 1. **Connect**: waits for a phone and moves on by itself; steps for turning on USB debugging; when
    permission is needed, asks to tap Allow on the phone; when Google's tool is missing, offers
    "Download from Google" without guessing a size.
-2. **Ready**: what was found, by kind, all selected; where it will be saved; Back up everything.
-   Private Android folders and unreadable storage are shown separately.
+2. **Ready**: files found by kind and a labeled group of four personal choices (messages, contacts,
+   call history, calendar), with a short note that they are read from the phone and saved in the
+   backup folder. Nothing is counted for personal data before copying. The main button works when
+   any tile is selected, including when the phone has no files. Private Android folders and
+   unreadable storage are shown separately.
 3. **Copying**: Moota runs along the cable between phone and laptop (the cable is the progress bar,
-   filled with `scaleX`); what is being copied, percentage, counts (`X of Y files`), time left;
-   Pause. Cable out: the unplugged mascot, a visible gap and plug at the phone end, and
+   filled with `scaleX`). File copying shows percentage, counts (`X of Y files`) and time left.
+   Personal copying names the list and shows counts only when both numbers are known; while paused,
+   unknown counts are hidden. It does not show file totals or time. Pause. Cable out: the unplugged
+   mascot, a visible gap and plug at the phone end, and
    "Plug it back in and it carries on" (or the Tap Allow prompt if permission is needed).
-4. **Finished**: how much was copied and checked (omitting zero counts, or "Nothing new to copy");
-   a calm notice directly under the summary about what is not included; anything skipped, failed,
-   kept private, or left out; from step 2, apps whose data Android keeps locked, with steps. Never
-   says a phone is safe to erase while any is listed. Offers
+4. **Finished**: how much was copied and checked, with a line for each saved personal list; refused
+   lists and their problems are named separately, as are lists the person left out. Any list absent
+   from both the saved results and left-out list is named as missing. Personal-only issues say
+   "Backed up, except for some things"; file issues say "some files". The notice names only missing
+   personal lists, always mentions data kept inside apps, and mentions drafts and picture messages
+   not downloaded only when messages were saved. It ends by asking the person to keep the phone as
+   it is until they have moved what is missing. Anything skipped, failed, kept private, or left out
+   is listed; from step 2, apps whose data Android keeps locked are shown with steps. Never says a
+   phone is safe to erase while any is listed. Offers
    "Open backup folder" and "Back up again" (unfinished puts "Back up again" first).
 5. **Restore**: pick a backup and a phone, choose what to put back.
 6. **Backups**: open one, search, preview, export chats, find duplicates.

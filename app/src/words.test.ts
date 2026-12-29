@@ -179,7 +179,7 @@ describe("placeName", () => {
 describe("TALK and talkLines", () => {
   it("gives every stage a pose and at least one non-empty line, and finished lines hold no braces", () => {
     const stages = Object.keys(TALK) as Stage[];
-    expect(stages.length).toBe(29);
+    expect(stages.length).toBe(33);
     for (const stage of stages) {
       const entry = TALK[stage];
       if (stage === "pausing") {

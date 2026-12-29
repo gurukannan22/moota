@@ -8,6 +8,7 @@ import {
   formatBytes,
   formatProgressCount,
   formatTimeLeft,
+  personalCopyingWords,
   percent,
 } from "../words";
 import styles from "./Copying.module.css";
@@ -33,7 +34,12 @@ export function Copying({
   onStartOver,
 }: CopyingProps) {
   const { progress } = state;
-  const pct =
+  const personal = progress?.personal;
+  const personalHeading = personal === undefined ? null : personalCopyingWords(personal.kind);
+  const personalCount = personal?.done !== undefined && personal.total !== undefined && !(personal.done === 0 && personal.total === 0)
+    ? `${new Intl.NumberFormat("en").format(personal.done)} of ${new Intl.NumberFormat("en").format(personal.total)}`
+    : null;
+  const pct = personal !== undefined ? undefined :
     progress !== null && progress.totalBytes > 0
       ? percent(progress.doneBytes, progress.totalBytes)
       : undefined;
@@ -54,6 +60,7 @@ export function Copying({
             />
             <h1 tabIndex={-1}>Paused</h1>
             {progress !== null ? (
+              personal !== undefined ? (personalCount === null ? null : <p className={styles.meta}>{personalCount}</p>) :
               <div className={styles.stats}>
                 <div className={styles.progressRow}>
                   {pct !== undefined ? (
@@ -139,8 +146,9 @@ export function Copying({
     );
   }
 
-  const heading =
-    progress !== null ? copyingWords(progress.kind) : "Getting ready";
+  const heading = personalHeading ?? (
+    progress !== null ? copyingWords(progress.kind) : "Getting ready"
+  );
 
   return (
     <section className={styles.screen}>
@@ -151,13 +159,14 @@ export function Copying({
           </div>
           <Trip
             mode={progress !== null ? "running" : "preparing"}
-            pose={talk.pose}
+            pose={personal !== undefined ? "documents" : talk.pose}
             label={heading}
             value={pct}
           />
           <h1 tabIndex={-1}>{heading}</h1>
           <div className={styles.stats}>
-            {progress !== null ? (
+            {personal !== undefined ? <p className={styles.meta}>{personalCount ?? "Reading from the phone"}</p> : null}
+            {personal === undefined && progress !== null ? (
               <>
                 <div className={styles.progressRow}>
                   {pct !== undefined ? (
@@ -178,9 +187,9 @@ export function Copying({
                   {formatTimeLeft(progress.secondsLeft)}
                 </p>
               </>
-            ) : (
+            ) : personal === undefined ? (
               <p className={styles.meta}>Working out what needs to be copied</p>
-            )}
+            ) : null}
           </div>
           <div className={styles.actions}>
             <Button

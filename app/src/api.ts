@@ -9,6 +9,22 @@ export type Kind =
   | "chats"
   | "other";
 
+export type PersonalKind = "messages" | "contacts" | "calls" | "calendar";
+
+export interface PersonalResult {
+  kind: PersonalKind;
+  saved: number | null;
+  attachments: number;
+  refused: string | null;
+  problems: string[];
+}
+
+export interface PersonalProgress {
+  kind: PersonalKind;
+  done?: number;
+  total?: number;
+}
+
 export type ErrorCode =
   | "busy"
   | "stopped"
@@ -84,6 +100,8 @@ export interface BackupReport {
   failed: Problem[];
   refused: string[];
   skipped: string[];
+  personal: PersonalResult[];
+  personalLeftOut: PersonalKind[];
   folder: string;
 }
 
@@ -94,6 +112,7 @@ export interface Progress {
   doneBytes: number;
   totalBytes: number;
   secondsLeft: number | null;
+  personal?: PersonalProgress;
 }
 
 export interface ToolProgress {
@@ -110,7 +129,7 @@ export interface Api {
   startBackup: (
     serial: string,
     folder: string,
-    kinds: Kind[],
+    choices: { kinds: Kind[]; personal: PersonalKind[] },
   ) => Promise<BackupReport>;
   stopJob: () => Promise<void>;
   suggestFolder: (serial: string, model: string | null) => Promise<Destination>;
@@ -157,8 +176,8 @@ export const api: Api = {
   phoneStatus: () => invoke<PhoneStatus>("phone_status"),
   downloadTool: () => invoke<void>("download_tool"),
   scanPhone: (serial) => invoke<ScanResult>("scan_phone", { serial }),
-  startBackup: (serial, folder, kinds) =>
-    invoke<BackupReport>("start_backup", { serial, folder, kinds }),
+  startBackup: (serial, folder, choices) =>
+    invoke<BackupReport>("start_backup", { serial, folder, choices }),
   stopJob: () => invoke<void>("stop_job"),
   suggestFolder: (serial, model) =>
     invoke<Destination>("suggest_folder", { serial, model }),
