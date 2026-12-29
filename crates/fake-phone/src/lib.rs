@@ -26,6 +26,11 @@ const FIND_BATCH_BYTES: usize = 65_536;
 const ARG_POINTER_BYTES: usize = 8;
 const CHECKSUM_PREFIX: &[u8] = b"for f in ";
 const CHECKSUM_SUFFIX: &[u8] = b"; do sha256sum < \"$f\" || echo unreadable; done";
+const STAT_SIZE_PREFIX: &[u8] = b"for f in ";
+const STAT_SIZE_SUFFIX: &[u8] = b"; do stat -c '%s' \"$f\" || echo unreadable; done";
+const PM_LIST_CMD: &[u8] = b"pm list packages -3 --user 0";
+const PM_PATH_PREFIX: &[u8] = b"pm path --user 0 ";
+const DUMPSYS_PKG_PREFIX: &[u8] = b"dumpsys package ";
 const CONTENT_QUERY_PREFIX: &[u8] = b"content query --uri ";
 const CONTENT_READ_PREFIX: &[u8] = b"content read --uri ";
 const CONTENT_READ_SUM_SUFFIX: &[u8] = b" | sha256sum";
@@ -38,6 +43,29 @@ pub enum Value {
     Null,
     Int(i64),
     Text(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum ShellFault {
+    /// Sends the given stdout, stderr, and exit status.
+    Reply {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        status: u8,
+    },
+    /// Sends stdout and closes without an exit status frame.
+    Cut { stdout: Vec<u8> },
+    /// Sends the given stdout with status 0 and empty stderr.
+    Stdout(Vec<u8>),
+    /// Stays silent until the fake phone stops.
+    Silent,
+}
+
+#[derive(Clone)]
+struct FakeApp {
+    version_code: Option<i64>,
+    version_name: Option<String>,
+    apks: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +135,15 @@ struct State {
     refused_providers: HashSet<String>,
     cut_queries: HashSet<String>,
     query_log: Vec<Vec<u8>>,
+    apps: BTreeMap<String, FakeApp>,
+    pm_list_fault: Option<ShellFault>,
+    pm_list_extra_lines: Vec<String>,
+    pm_path_fault: HashMap<String, ShellFault>,
+    pm_path_extra_lines: HashMap<String, Vec<String>>,
+    dumpsys_fault: HashMap<String, ShellFault>,
+    stat_fault: HashMap<Vec<u8>, ShellFault>,
+    checksum_fault: HashMap<Vec<u8>, ShellFault>,
+    stop_after_pm_path: HashMap<String, Arc<AtomicBool>>,
 }
 
 struct Shared {
@@ -422,6 +459,121 @@ impl FakePhone {
     pub fn query_log(&self) -> Vec<Vec<u8>> {
         self.shared.state.lock().expect("lock").query_log.clone()
     }
+
+    pub fn put_app(
+        &self,
+        package: &str,
+        version_code: Option<i64>,
+        version_name: Option<&str>,
+        apks: &[(&str, &[u8])],
+    ) {
+        let mut state = self.shared.state.lock().expect("lock");
+        let mut paths = Vec::with_capacity(apks.len());
+        for &(path, data) in apks {
+            state.files.insert(
+                path.as_bytes().to_vec(),
+                FileEntry {
+                    data: data.to_vec(),
+                    modified: 0,
+                },
+            );
+            paths.push(path.to_string());
+        }
+        state.apps.insert(
+            package.to_string(),
+            FakeApp {
+                version_code,
+                version_name: version_name.map(str::to_string),
+                apks: paths,
+            },
+        );
+    }
+
+    pub fn remove_app(&self, package: &str) {
+        let mut state = self.shared.state.lock().expect("lock");
+        if let Some(app) = state.apps.remove(package) {
+            for path in app.apks {
+                state.files.remove(path.as_bytes());
+            }
+        }
+    }
+
+    pub fn set_pm_list_fault(&self, fault: Option<ShellFault>) {
+        self.shared.state.lock().expect("lock").pm_list_fault = fault;
+    }
+
+    pub fn set_pm_list_extra_lines(&self, lines: Vec<String>) {
+        self.shared.state.lock().expect("lock").pm_list_extra_lines = lines;
+    }
+
+    pub fn set_pm_path_fault(&self, package: &str, fault: Option<ShellFault>) {
+        let mut state = self.shared.state.lock().expect("lock");
+        match fault {
+            Some(fault) => {
+                state.pm_path_fault.insert(package.to_string(), fault);
+            }
+            None => {
+                state.pm_path_fault.remove(package);
+            }
+        }
+    }
+
+    pub fn set_pm_path_extra_lines(&self, package: &str, lines: Vec<String>) {
+        let mut state = self.shared.state.lock().expect("lock");
+        if lines.is_empty() {
+            state.pm_path_extra_lines.remove(package);
+        } else {
+            state.pm_path_extra_lines.insert(package.to_string(), lines);
+        }
+    }
+
+    pub fn set_dumpsys_fault(&self, package: &str, fault: Option<ShellFault>) {
+        let mut state = self.shared.state.lock().expect("lock");
+        match fault {
+            Some(fault) => {
+                state.dumpsys_fault.insert(package.to_string(), fault);
+            }
+            None => {
+                state.dumpsys_fault.remove(package);
+            }
+        }
+    }
+
+    pub fn set_stat_fault(&self, path: &[u8], fault: Option<ShellFault>) {
+        let mut state = self.shared.state.lock().expect("lock");
+        match fault {
+            Some(fault) => {
+                state.stat_fault.insert(path.to_vec(), fault);
+            }
+            None => {
+                state.stat_fault.remove(path);
+            }
+        }
+    }
+
+    pub fn set_checksum_fault(&self, path: &[u8], fault: Option<ShellFault>) {
+        let mut state = self.shared.state.lock().expect("lock");
+        match fault {
+            Some(fault) => {
+                state.checksum_fault.insert(path.to_vec(), fault);
+            }
+            None => {
+                state.checksum_fault.remove(path);
+            }
+        }
+    }
+
+    pub fn set_stop_after_pm_path(&self, package: &str, flag: Option<Arc<AtomicBool>>) {
+        let mut state = self.shared.state.lock().expect("lock");
+        match flag {
+            Some(flag) => {
+                state.stop_after_pm_path.insert(package.to_string(), flag);
+            }
+            None => {
+                state.stop_after_pm_path.remove(package);
+            }
+        }
+    }
 }
 
 fn insert_row(table: &mut FakeTable, columns: impl IntoIterator<Item = (String, Value)>) {
@@ -543,6 +695,10 @@ enum ParsedCommand {
     OldFind(Vec<u8>),
     Find(Vec<u8>),
     Checksums(Vec<Vec<u8>>),
+    StatSizes(Vec<Vec<u8>>),
+    PmListPackages,
+    PmPath(String),
+    DumpsysPackage(String),
     ContentQuery {
         uri: String,
         projection: Vec<String>,
@@ -558,6 +714,21 @@ enum ParsedCommand {
 fn parse_command(command: &[u8]) -> Result<ParsedCommand, Vec<u8>> {
     if command == STORAGE_CMD {
         return Ok(ParsedCommand::Storage);
+    }
+    if command == PM_LIST_CMD {
+        return Ok(ParsedCommand::PmListPackages);
+    }
+    if let Some(rest) = command.strip_prefix(PM_PATH_PREFIX) {
+        return parse_one_quoted_word(rest)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(ParsedCommand::PmPath)
+            .ok_or_else(|| b"unexpected pm path command\n".to_vec());
+    }
+    if let Some(rest) = command.strip_prefix(DUMPSYS_PKG_PREFIX) {
+        return parse_one_quoted_word(rest)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(ParsedCommand::DumpsysPackage)
+            .ok_or_else(|| b"unexpected dumpsys package command\n".to_vec());
     }
     if let Some(rest) = command
         .strip_prefix(FIND_PREFIX)
@@ -582,6 +753,14 @@ fn parse_command(command: &[u8]) -> Result<ParsedCommand, Vec<u8>> {
         return parse_quoted_words(rest)
             .map(ParsedCommand::Checksums)
             .ok_or_else(|| b"unexpected checksum command\n".to_vec());
+    }
+    if let Some(rest) = command
+        .strip_prefix(STAT_SIZE_PREFIX)
+        .and_then(|s| s.strip_suffix(STAT_SIZE_SUFFIX))
+    {
+        return parse_quoted_words(rest)
+            .map(ParsedCommand::StatSizes)
+            .ok_or_else(|| b"unexpected stat command\n".to_vec());
     }
     if let Some(cmd) = parse_content_query(command) {
         return Ok(cmd);
@@ -770,6 +949,34 @@ fn handle_shell(stream: &mut TcpStream, shared: &Shared, command: &[u8]) -> io::
         ParsedCommand::OldFind(root) => handle_find(stream, shared, &root, false),
         ParsedCommand::Find(root) => handle_find(stream, shared, &root, true),
         ParsedCommand::Checksums(paths) => handle_checksums(stream, shared, &paths),
+        ParsedCommand::StatSizes(paths) => handle_stat_sizes(stream, shared, &paths),
+        ParsedCommand::PmListPackages => {
+            shared
+                .state
+                .lock()
+                .expect("lock")
+                .query_log
+                .push(command.to_vec());
+            handle_pm_list(stream, shared)
+        }
+        ParsedCommand::PmPath(package) => {
+            shared
+                .state
+                .lock()
+                .expect("lock")
+                .query_log
+                .push(command.to_vec());
+            handle_pm_path(stream, shared, &package)
+        }
+        ParsedCommand::DumpsysPackage(package) => {
+            shared
+                .state
+                .lock()
+                .expect("lock")
+                .query_log
+                .push(command.to_vec());
+            handle_dumpsys_package(stream, shared, &package)
+        }
         ParsedCommand::ContentQuery {
             uri,
             projection,
@@ -1228,27 +1435,205 @@ fn handle_find(
     stream.flush()
 }
 
-fn handle_checksums(stream: &mut TcpStream, shared: &Shared, paths: &[Vec<u8>]) -> io::Result<()> {
-    let (checksum_delay, stop_after_checksum, stdout) = {
-        let mut state = shared.state.lock().expect("lock");
-        let delay = state.checksum_delay;
-        let stop_after = state.stop_after_checksum.take();
-        let mut out = Vec::new();
-        for path in paths {
-            match state.files.get(path) {
-                Some(entry) => {
-                    let digest = Sha256::digest(&entry.data);
-                    for byte in digest {
-                        out.push(hex_nibble(byte >> 4));
-                        out.push(hex_nibble(byte & 0xf));
-                    }
-                    out.extend_from_slice(b"  -\n");
-                }
-                None => out.extend_from_slice(b"unreadable\n"),
+fn send_fault(stream: &mut TcpStream, shared: &Shared, fault: ShellFault) -> io::Result<()> {
+    match fault {
+        ShellFault::Reply {
+            stdout,
+            stderr,
+            status,
+        } => {
+            if !stdout.is_empty() {
+                send_shell_packet(stream, 1, &stdout)?;
             }
+            if !stderr.is_empty() {
+                send_shell_packet(stream, 2, &stderr)?;
+            }
+            send_shell_packet(stream, 3, &[status])?;
+            stream.flush()
         }
-        (delay, stop_after, out)
+        ShellFault::Cut { stdout } => {
+            if !stdout.is_empty() {
+                send_shell_packet(stream, 1, &stdout)?;
+            }
+            stream.flush()
+        }
+        ShellFault::Stdout(stdout) => {
+            if !stdout.is_empty() {
+                send_shell_packet(stream, 1, &stdout)?;
+            }
+            send_shell_packet(stream, 3, &[0])?;
+            stream.flush()
+        }
+        ShellFault::Silent => {
+            let release = AtomicBool::new(false);
+            wait_bounded(shared, &release, Duration::from_secs(5));
+            Ok(())
+        }
+    }
+}
+
+fn handle_pm_list(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
+    let (fault, stdout) = {
+        let state = shared.state.lock().expect("lock");
+        if let Some(fault) = state.pm_list_fault.clone() {
+            (Some(fault), Vec::new())
+        } else {
+            let mut out = Vec::new();
+            for package in state.apps.keys() {
+                out.extend_from_slice(b"package:");
+                out.extend_from_slice(package.as_bytes());
+                out.push(b'\n');
+            }
+            for extra in &state.pm_list_extra_lines {
+                out.extend_from_slice(extra.as_bytes());
+                out.push(b'\n');
+            }
+            (None, out)
+        }
     };
+    if let Some(fault) = fault {
+        return send_fault(stream, shared, fault);
+    }
+    if !stdout.is_empty() {
+        send_shell_packet(stream, 1, &stdout)?;
+    }
+    send_shell_packet(stream, 3, &[0])?;
+    stream.flush()
+}
+
+fn handle_pm_path(stream: &mut TcpStream, shared: &Shared, package: &str) -> io::Result<()> {
+    let (fault, stop_after, stdout, status) = {
+        let mut state = shared.state.lock().expect("lock");
+        let stop_after = state.stop_after_pm_path.remove(package);
+        if let Some(fault) = state.pm_path_fault.get(package).cloned() {
+            (Some(fault), stop_after, Vec::new(), 0)
+        } else if let Some(app) = state.apps.get(package) {
+            let mut out = Vec::new();
+            for path in &app.apks {
+                out.extend_from_slice(b"package:");
+                out.extend_from_slice(path.as_bytes());
+                out.push(b'\n');
+            }
+            if let Some(extras) = state.pm_path_extra_lines.get(package) {
+                for extra in extras {
+                    out.extend_from_slice(extra.as_bytes());
+                    out.push(b'\n');
+                }
+            }
+            (None, stop_after, out, 0)
+        } else {
+            (None, stop_after, Vec::new(), 1)
+        }
+    };
+    if let Some(flag) = stop_after {
+        flag.store(true, Ordering::SeqCst);
+    }
+    if let Some(fault) = fault {
+        return send_fault(stream, shared, fault);
+    }
+    if !stdout.is_empty() {
+        send_shell_packet(stream, 1, &stdout)?;
+    }
+    send_shell_packet(stream, 3, &[status])?;
+    stream.flush()
+}
+
+fn handle_dumpsys_package(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    package: &str,
+) -> io::Result<()> {
+    let (fault, stdout) = {
+        let state = shared.state.lock().expect("lock");
+        if let Some(fault) = state.dumpsys_fault.get(package).cloned() {
+            (Some(fault), Vec::new())
+        } else if let Some(app) = state.apps.get(package) {
+            let mut text = format!("Packages:\n  Package [{package}] (1234abcd):\n");
+            if let Some(vc) = app.version_code {
+                text.push_str(&format!("    versionCode={vc} minSdk=26 targetSdk=34\n"));
+            }
+            if let Some(vn) = &app.version_name {
+                text.push_str(&format!("    versionName={vn}\n"));
+            }
+            (None, text.into_bytes())
+        } else {
+            (
+                None,
+                format!("Unable to find package: {package}\n").into_bytes(),
+            )
+        }
+    };
+    if let Some(fault) = fault {
+        return send_fault(stream, shared, fault);
+    }
+    if !stdout.is_empty() {
+        send_shell_packet(stream, 1, &stdout)?;
+    }
+    send_shell_packet(stream, 3, &[0])?;
+    stream.flush()
+}
+
+fn handle_stat_sizes(stream: &mut TcpStream, shared: &Shared, paths: &[Vec<u8>]) -> io::Result<()> {
+    let (fault, stdout) = {
+        let state = shared.state.lock().expect("lock");
+        let fault = paths.iter().find_map(|p| state.stat_fault.get(p).cloned());
+        if let Some(fault) = fault {
+            (Some(fault), Vec::new())
+        } else {
+            let mut out = Vec::new();
+            for path in paths {
+                match state.files.get(path) {
+                    Some(entry) => {
+                        out.extend_from_slice(entry.data.len().to_string().as_bytes());
+                        out.push(b'\n');
+                    }
+                    None => out.extend_from_slice(b"unreadable\n"),
+                }
+            }
+            (None, out)
+        }
+    };
+    if let Some(fault) = fault {
+        return send_fault(stream, shared, fault);
+    }
+    if !stdout.is_empty() {
+        send_shell_packet(stream, 1, &stdout)?;
+    }
+    send_shell_packet(stream, 3, &[0])?;
+    stream.flush()
+}
+
+fn handle_checksums(stream: &mut TcpStream, shared: &Shared, paths: &[Vec<u8>]) -> io::Result<()> {
+    let (fault, checksum_delay, stop_after_checksum, stdout) = {
+        let mut state = shared.state.lock().expect("lock");
+        let fault = paths
+            .iter()
+            .find_map(|p| state.checksum_fault.get(p).cloned());
+        if let Some(fault) = fault {
+            (Some(fault), None, None, Vec::new())
+        } else {
+            let delay = state.checksum_delay;
+            let stop_after = state.stop_after_checksum.take();
+            let mut out = Vec::new();
+            for path in paths {
+                match state.files.get(path) {
+                    Some(entry) => {
+                        let digest = Sha256::digest(&entry.data);
+                        for byte in digest {
+                            out.push(hex_nibble(byte >> 4));
+                            out.push(hex_nibble(byte & 0xf));
+                        }
+                        out.extend_from_slice(b"  -\n");
+                    }
+                    None => out.extend_from_slice(b"unreadable\n"),
+                }
+            }
+            (None, delay, stop_after, out)
+        }
+    };
+    if let Some(fault) = fault {
+        return send_fault(stream, shared, fault);
+    }
 
     if let Some(delay) = checksum_delay {
         wait_bounded(shared, &shared.checksum_delay_release, delay);
@@ -1494,6 +1879,31 @@ mod tests {
         assert!(
             parse_command(b"content read --uri 'content://mms/part/1' --user 0 | md5sum").is_err()
         );
+        assert!(matches!(
+            parse_command(b"pm list packages -3 --user 0"),
+            Ok(ParsedCommand::PmListPackages)
+        ));
+        assert!(parse_command(b"pm list packages -3").is_err());
+        assert!(parse_command(b"pm list packages --user 0").is_err());
+        assert!(matches!(
+            parse_command(b"pm path --user 0 'com.example.app'"),
+            Ok(ParsedCommand::PmPath(pkg)) if pkg == "com.example.app"
+        ));
+        assert!(parse_command(b"pm path 'com.example.app'").is_err());
+        assert!(parse_command(b"pm path --user 0 com.example.app").is_err());
+        assert!(matches!(
+            parse_command(b"dumpsys package 'com.example.app'"),
+            Ok(ParsedCommand::DumpsysPackage(pkg)) if pkg == "com.example.app"
+        ));
+        assert!(parse_command(b"dumpsys package com.example.app").is_err());
+        assert!(matches!(
+            parse_command(b"for f in '/data/app/a/base.apk'; do stat -c '%s' \"$f\" || echo unreadable; done"),
+            Ok(ParsedCommand::StatSizes(paths)) if paths == vec![b"/data/app/a/base.apk".to_vec()]
+        ));
+        assert!(
+            parse_command(b"for f in '/a'; do stat -c '%Y' \"$f\" || echo unreadable; done")
+                .is_err()
+        );
     }
 
     fn run_shell_output(phone: &FakePhone, command: &str) -> (String, String) {
@@ -1676,5 +2086,54 @@ mod tests {
         );
         assert!(null_err.is_empty());
         assert_eq!(null_out, "Row: 0 _id=2\n");
+    }
+
+    #[test]
+    fn pm_list_pm_path_and_dumpsys_answer_and_apply_faults() {
+        let phone = FakePhone::start();
+        assert_eq!(run_shell_stdout(&phone, "pm list packages -3 --user 0"), "");
+
+        phone.put_app(
+            "com.example.one",
+            Some(12),
+            Some("1.2"),
+            &[
+                ("/data/app/one/base.apk", b"base"),
+                ("/data/app/one/split_en.apk", b"split"),
+            ],
+        );
+        assert_eq!(
+            run_shell_stdout(&phone, "pm list packages -3 --user 0"),
+            "package:com.example.one\n"
+        );
+        assert_eq!(
+            run_shell_stdout(&phone, "pm path --user 0 'com.example.one'"),
+            "package:/data/app/one/base.apk\npackage:/data/app/one/split_en.apk\n"
+        );
+        let dumpsys = run_shell_stdout(&phone, "dumpsys package 'com.example.one'");
+        assert!(dumpsys.contains("Package [com.example.one]"));
+        assert!(dumpsys.contains("versionCode=12 "));
+        assert!(dumpsys.contains("versionName=1.2\n"));
+        assert_eq!(
+            run_shell_stdout(
+                &phone,
+                "for f in '/data/app/one/base.apk' '/data/app/one/split_en.apk'; do stat -c '%s' \"$f\" || echo unreadable; done"
+            ),
+            "4\n5\n"
+        );
+
+        phone.set_pm_list_extra_lines(vec!["package:badpkg".into()]);
+        assert_eq!(
+            run_shell_stdout(&phone, "pm list packages -3 --user 0"),
+            "package:com.example.one\npackage:badpkg\n"
+        );
+        phone.set_pm_list_fault(Some(ShellFault::Reply {
+            stdout: Vec::new(),
+            stderr: b"SecurityException: denied\n".to_vec(),
+            status: 1,
+        }));
+        let (out, err) = run_shell_output(&phone, "pm list packages -3 --user 0");
+        assert!(out.is_empty());
+        assert!(err.contains("SecurityException"));
     }
 }

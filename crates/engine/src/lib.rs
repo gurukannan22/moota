@@ -1,4 +1,5 @@
 pub mod adb;
+pub mod apps;
 pub mod backup;
 pub mod content;
 pub mod duplicates;

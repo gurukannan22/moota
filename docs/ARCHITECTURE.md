@@ -118,6 +118,23 @@ identical pictures share one file. Copied attachments are recorded in the append
 back from the index are validated before use and nothing inside `attachments/` is deleted. If the
 phone refuses a whole list, that kind is reported as refused and its previous files stay untouched.
 
+### Apps
+
+`apps` lists third-party apps for user 0 with `pm list packages -3 --user 0`, reads installer paths
+with `pm path --user 0`, reads optional version metadata with `dumpsys package`, checks sizes and
+SHA-256 checksums, stages files in `Unfinished/`, and moves replaced copies and `app.json` to
+`Older versions/<time>/Apps/<package>/`. Every listed app is recorded in `AppsReport.locked`
+because Android keeps private app data locked away from a computer. Package names stay inside the
+backup folder (`Apps/` and `last-report.json`); error sentences and `moota-cli` output never print
+them.
+
+Inside `backup::run`, `apps: bool` runs after the personal kinds and inside the same backup-folder
+lock, filling `Report.apps` as each app finishes so an interruption preserves earlier results.
+`BackupRecord.problems` counts a refused app list, each app not saved, and each app-list or path
+problem line. `moota-cli backup` enables apps by default, accepts `--no-apps`, and closes with the
+number of apps whose own data is not included. The desktop app command (`start_backup`) still
+passes `apps: false` until the screens are wired for app results.
+
 ### Restore
 
 | Kind | How |
@@ -184,10 +201,13 @@ the same check (the predefined Quit item calls terminate directly and bypasses `
 quitting from the Dock or logging out still ends the app at once, which is safe because a copy only
 counts after it is checked and moved into place.
 
-Personal kinds run first while the backup folder is locked. A refused personal kind does not stop
-file copying; losing the phone or stopping ends the run while preserving completed personal results
-in the report. `personalLeftOut` names personal kinds the caller did not choose. A backup record
-counts each failed file, refused or skipped storage, refused personal kind, and personal problem.
+Personal kinds run first while the backup folder is locked, followed by app installers when `apps`
+is enabled, then ordinary files. A refused personal kind or app list does not stop file copying;
+losing the phone or stopping ends the run while preserving completed personal and app results in
+the report. `personalLeftOut` names personal kinds the caller did not choose. `Report.apps` is
+omitted when apps were not chosen. A backup record counts each failed file, refused or skipped
+storage, refused personal kind, personal problem, refused app list, unsaved app, and app-list or
+path problem line.
 
 ## Screens
 

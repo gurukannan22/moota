@@ -1,6 +1,7 @@
 //! Lists the phone's shared storage, copies it, and checks every copy against the phone.
 
 use crate::adb::{quote, Error, Server, Sync, MAX_COMMAND, MAX_PATH};
+use crate::apps::{save_apps_into, AppsReport};
 use crate::folder::{is_ascii_digits, put_in_place, write_json_atomic, FolderLock, Parts};
 use crate::kinds::{kind_of, Kind};
 use crate::names::{as_text, local_path, Taken};
@@ -156,6 +157,8 @@ pub struct Report {
     pub skipped: Vec<String>,
     pub personal: Vec<PersonalResult>,
     pub personal_left_out: Vec<PersonalKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<AppsReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,12 +541,14 @@ fn parse_record(record: &[u8], root: &Root) -> Option<PhoneFile> {
 /// Copies the chosen kinds from `scan` into `folder`. Files already copied and unchanged are
 /// left alone. Both `moota.json` and `last-report.json` are updated atomically on success and
 /// on error.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     server: &Server,
     phone: &Phone,
     scan: &Scan,
     kinds: &[Kind],
     personal: &[PersonalKind],
+    apps: bool,
     folder: &Path,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report> {
@@ -556,7 +561,7 @@ pub fn run(
         .into_iter()
         .filter(|kind| personal.contains(kind))
         .collect();
-    if chosen.is_empty() && chosen_personal.is_empty() {
+    if chosen.is_empty() && chosen_personal.is_empty() && !apps {
         bail!("choose at least one kind of file to back up");
     }
     // Check before creating the folder or lock file so a foreign or unreadable folder is untouched.
@@ -643,6 +648,13 @@ pub fn run(
                 });
             },
         )?;
+        if apps {
+            let mut apps_report = AppsReport::default();
+            let apps_result =
+                save_apps_into(server, &phone.serial, &folder, &stamp, &mut apps_report);
+            report.apps = Some(apps_report);
+            apps_result?;
+        }
         if !chosen.is_empty() {
             let mut job = Job::open(server, &phone.serial, &folder)?;
             job.copy_all(&selected, &chosen, &mut report, progress)?;
@@ -664,7 +676,12 @@ pub fn run(
                     .iter()
                     .map(|result| usize::from(result.refused.is_some()) + result.problems.len())
                     .fold(0usize, usize::saturating_add),
-            );
+            )
+            .saturating_add(report.apps.as_ref().map_or(0, |apps| {
+                usize::from(apps.refused.is_some())
+                    .saturating_add(apps.apps.iter().filter(|app| !app.saved).count())
+                    .saturating_add(apps.problems.len())
+            }));
     }
     let save_info =
         write_json_atomic(&folder.join(INFO_FILE), &info).context("could not save moota.json");
@@ -1579,6 +1596,7 @@ mod tests {
             skipped: vec![],
             personal: vec![],
             personal_left_out: vec![],
+            apps: None,
         };
         let val = serde_json::to_value(&report).unwrap();
         assert_eq!(val["copiedBytes"], 42);
@@ -2340,6 +2358,7 @@ mod listing_command_tests {
             &current,
             &Kind::ALL,
             &[],
+            false,
             folder,
             &mut |_| {},
         )

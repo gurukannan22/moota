@@ -165,6 +165,7 @@ fn backup_saves_all_personal_kinds_with_files() {
         &scan,
         &Kind::ALL,
         &PersonalKind::ALL,
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -189,6 +190,7 @@ fn a_refused_personal_kind_does_not_stop_files_or_other_kinds() {
         &scan,
         &Kind::ALL,
         &PersonalKind::ALL,
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -221,6 +223,7 @@ fn losing_phone_during_personal_data_can_resume_on_a_second_run() {
         &scan,
         &[],
         &PersonalKind::ALL,
+        false,
         dest.path(),
         &mut |_| {},
     );
@@ -232,6 +235,7 @@ fn losing_phone_during_personal_data_can_resume_on_a_second_run() {
         &scan,
         &[],
         &PersonalKind::ALL,
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -255,6 +259,7 @@ fn stop_during_personal_data_keeps_completed_results_in_last_report() {
         &scan,
         &[],
         &PersonalKind::ALL,
+        false,
         dest.path(),
         &mut |progress| {
             if progress
@@ -288,6 +293,7 @@ fn backup_can_choose_only_personal_or_only_files() {
         &scan,
         &[],
         &[PersonalKind::Calls],
+        false,
         personal_dest.path(),
         &mut |_| {},
     )
@@ -304,6 +310,7 @@ fn backup_can_choose_only_personal_or_only_files() {
         &scan,
         &[Kind::Music],
         &[],
+        false,
         files_dest.path(),
         &mut |_| {},
     )
@@ -474,6 +481,7 @@ fn a_full_copy_matches_bytes_and_dates() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -522,6 +530,7 @@ fn b_second_run_copies_nothing_and_sends_no_recv() {
         &scan1,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -536,6 +545,7 @@ fn b_second_run_copies_nothing_and_sends_no_recv() {
         &scan2,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -562,6 +572,7 @@ fn c_changed_file_keeps_all_older_versions() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -579,6 +590,7 @@ fn c_changed_file_keeps_all_older_versions() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -596,6 +608,7 @@ fn c_changed_file_keeps_all_older_versions() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -630,6 +643,7 @@ fn d_dropped_connection_leaves_no_half_file_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -648,6 +662,7 @@ fn d_dropped_connection_leaves_no_half_file_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -693,6 +708,7 @@ fn e_corrupted_transfers_are_retried_or_rejected() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -733,6 +749,7 @@ fn f_refused_file_is_reported_and_others_are_copied() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -798,6 +815,7 @@ fn g_awkward_and_case_only_names_each_get_their_own_copy() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -892,6 +910,7 @@ fn i_unreadable_sd_card_is_skipped_while_others_copy() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -941,6 +960,7 @@ fn j_transport_failure_after_refusal_ends_as_lost_connection() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -976,6 +996,7 @@ fn k_user_unfinished_folder_survives_untouched() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1130,6 +1151,7 @@ fn n_sd_card_killed_mid_record_is_skipped_and_others_copy() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1177,6 +1199,7 @@ fn o_leftover_part_files_are_removed_without_touching_other_entries() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1213,6 +1236,7 @@ fn p_invalid_utf8_and_percent_text_paths_stay_distinct() {
         &scan1,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1246,6 +1270,7 @@ fn p_invalid_utf8_and_percent_text_paths_stay_distinct() {
         &scan2,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1272,6 +1297,7 @@ fn q_long_question_mark_names_are_shortened_and_kept_apart() {
         &scan1,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1300,6 +1326,7 @@ fn q_long_question_mark_names_are_shortened_and_kept_apart() {
         &scan2,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1328,6 +1355,7 @@ fn r_stalled_transfer_times_out_as_lost_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1351,6 +1379,7 @@ fn r_stalled_transfer_times_out_as_lost_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1412,6 +1441,7 @@ fn t_silent_checksum_times_out_as_lost_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1444,6 +1474,7 @@ fn t_silent_checksum_times_out_as_lost_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1475,6 +1506,7 @@ fn u_slow_checksum_for_big_file_gets_extra_time() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1512,6 +1544,7 @@ fn v_long_path_is_skipped_without_stopping_or_reconnecting() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1616,6 +1649,7 @@ fn w_exact_1024_byte_path_that_cannot_fit_locally_does_not_stop_backup() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1638,6 +1672,7 @@ fn w_exact_1024_byte_path_that_cannot_fit_locally_does_not_stop_backup() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1674,6 +1709,7 @@ fn x_choosing_kinds_copies_only_those_and_second_run_picks_up_rest() {
         &scan,
         &[],
         &[],
+        false,
         &empty_dest,
         &mut |_| {},
     )
@@ -1688,6 +1724,7 @@ fn x_choosing_kinds_copies_only_those_and_second_run_picks_up_rest() {
         &scan,
         &[Kind::Music, Kind::Photos],
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1736,6 +1773,7 @@ fn x_choosing_kinds_copies_only_those_and_second_run_picks_up_rest() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1774,6 +1812,7 @@ fn y_copies_in_kind_order() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1815,6 +1854,7 @@ fn z_progress_starts_at_existing_is_monotonic_and_ends_at_total() {
         &scan1,
         &[Kind::Photos],
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1836,6 +1876,7 @@ fn z_progress_starts_at_existing_is_monotonic_and_ends_at_total() {
         &scan2,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |p| events.push(p.clone()),
     )
@@ -1890,6 +1931,7 @@ fn za_another_phones_folder_is_refused_without_touching_it() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1906,6 +1948,7 @@ fn za_another_phones_folder_is_refused_without_touching_it() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -1927,6 +1970,7 @@ fn za_another_phones_folder_is_refused_without_touching_it() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest2.path(),
         &mut |_| {},
     )
@@ -1968,6 +2012,7 @@ fn zb_newer_or_damaged_moota_json_is_refused_and_left_untouched() {
             &scan,
             &Kind::ALL,
             &[],
+            false,
             dest.path(),
             &mut |_| {},
         )
@@ -1999,6 +2044,7 @@ fn zc_interrupted_run_records_unfinished_entry_and_next_run_adds_second() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2021,6 +2067,7 @@ fn zc_interrupted_run_records_unfinished_entry_and_next_run_adds_second() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2045,6 +2092,7 @@ fn zc_interrupted_run_records_unfinished_entry_and_next_run_adds_second() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2098,6 +2146,7 @@ fn zd_stop_during_listing_returns_stopped_quickly() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2134,6 +2183,7 @@ fn ze_stop_during_stalled_transfer_returns_stopped_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |p| {
             // Trigger after the stalled file's first half has arrived (second chunk of 200 KB).
@@ -2181,6 +2231,7 @@ fn ze_stop_during_stalled_transfer_returns_stopped_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2223,6 +2274,7 @@ fn zf_stop_during_slow_checksum_returns_stopped_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |p| {
             // Enable the slow checksum only after a.jpg has finished and b.bin's bytes arrived.
@@ -2269,6 +2321,7 @@ fn zf_stop_during_slow_checksum_returns_stopped_and_rerun_finishes() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2298,6 +2351,7 @@ fn zg_stop_before_start_and_between_files() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest_before.path(),
         &mut |_| {},
     )
@@ -2319,6 +2373,7 @@ fn zg_stop_before_start_and_between_files() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |p| {
             if p.done_files == 1 {
@@ -2353,6 +2408,7 @@ fn zg_stop_before_start_and_between_files() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2395,6 +2451,7 @@ fn zh_grown_early_file_never_exceeds_started_files_scanned_size() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |p| events.push(p.clone()),
     )
@@ -2472,6 +2529,7 @@ fn zi_backup_record_counts_problems_and_cleans_only_our_json_temps() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2543,6 +2601,7 @@ fn zj_silent_phone_times_out_as_lost_even_with_unset_stop_flag() {
             &scan,
             &Kind::ALL,
             &[],
+            false,
             &dest_path,
             &mut |_| {},
         )
@@ -2599,6 +2658,7 @@ fn zj_silent_phone_times_out_as_lost_even_with_unset_stop_flag() {
             &scan,
             &Kind::ALL,
             &[],
+            false,
             &dest_path,
             &mut |_| {},
         )
@@ -2633,6 +2693,7 @@ fn zk_backup_record_counts_refused_folders_and_skipped_storages() {
         &scan1,
         &Kind::ALL,
         &[],
+        false,
         dest1.path(),
         &mut |_| {},
     )
@@ -2659,6 +2720,7 @@ fn zk_backup_record_counts_refused_folders_and_skipped_storages() {
         &scan2,
         &Kind::ALL,
         &[],
+        false,
         dest2.path(),
         &mut |_| {},
     )
@@ -2689,6 +2751,7 @@ fn zl_stop_after_checksum_keeps_nothing_from_that_batch() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )
@@ -2710,6 +2773,7 @@ fn zl_stop_after_checksum_keeps_nothing_from_that_batch() {
         &scan,
         &Kind::ALL,
         &[],
+        false,
         dest.path(),
         &mut |_| {},
     )

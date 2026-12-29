@@ -384,6 +384,7 @@ fn start_backup_using<A>(
         &scan,
         &unique_kinds,
         &unique_personal,
+        false,
         folder_path,
         &mut |progress| {
             if progress.personal.is_some() {
@@ -1705,6 +1706,7 @@ mod tests {
                 skipped: vec![],
                 personal: vec![],
                 personal_left_out: vec![],
+                apps: None,
             },
             folder: "dest".into(),
         })

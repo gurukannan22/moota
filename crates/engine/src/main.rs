@@ -40,6 +40,9 @@ enum Action {
     Backup {
         /// The folder to copy into. Use one folder per phone.
         folder: PathBuf,
+        /// Skip copying app installers
+        #[arg(long)]
+        no_apps: bool,
     },
 }
 
@@ -104,7 +107,7 @@ fn run() -> Result<bool> {
             print_refused(&scan.refused, !scan.skipped.is_empty());
             Ok(scan.skipped.is_empty())
         }
-        Action::Backup { folder } => {
+        Action::Backup { folder, no_apps } => {
             let mut meter = Meter::new();
             let target = Phone {
                 serial: phone.serial.clone(),
@@ -116,6 +119,7 @@ fn run() -> Result<bool> {
                 &scan,
                 &Kind::ALL,
                 &PersonalKind::ALL,
+                !no_apps,
                 &folder,
                 &mut |p| meter.show(p),
             );
@@ -126,12 +130,8 @@ fn run() -> Result<bool> {
             })?;
             print_report(&report);
             println!("Saved in {}", folder.display());
-            Ok(report.failed.is_empty()
-                && report.skipped.is_empty()
-                && report
-                    .personal
-                    .iter()
-                    .all(|result| result.refused.is_none() && result.problems.is_empty()))
+            println!("{}", apps_closing_line(&report));
+            Ok(report_ok(&report))
         }
     }
 }
@@ -178,6 +178,66 @@ fn choose<'a>(devices: &'a [Device], serial: Option<&str>) -> Result<&'a Device>
     }
 }
 
+fn report_ok(report: &Report) -> bool {
+    let apps_ok = report.apps.as_ref().is_none_or(|apps| {
+        apps.refused.is_none() && apps.problems.is_empty() && apps.apps.iter().all(|app| app.saved)
+    });
+    report.failed.is_empty()
+        && report.skipped.is_empty()
+        && report
+            .personal
+            .iter()
+            .all(|result| result.refused.is_none() && result.problems.is_empty())
+        && apps_ok
+}
+
+fn apps_closing_line(report: &Report) -> String {
+    match &report.apps {
+        Some(apps) if apps.refused.is_some() => {
+            "Could not list apps; Android keeps every app's own data private, so it is not included."
+                .to_string()
+        }
+        Some(apps) => match apps.locked.len() {
+            0 => "No apps were found, so 0 apps have data left out.".to_string(),
+            1 => "1 app has its own data kept private by Android, so it is not included."
+                .to_string(),
+            n => format!(
+                "{n} apps have their own data kept private by Android, so it is not included."
+            ),
+        },
+        None => {
+            "Apps were left out; Android keeps every app's own data private, so it is not included."
+                .to_string()
+        }
+    }
+}
+
+fn apps_summary_lines(report: &Report) -> Vec<String> {
+    let Some(apps) = &report.apps else {
+        return Vec::new();
+    };
+    if let Some(reason) = &apps.refused {
+        return vec![format!("Apps: {reason}.")];
+    }
+    let saved = apps.apps.iter().filter(|app| app.saved).count();
+    let already_saved = apps.apps.iter().filter(|app| app.already_saved).count();
+    let failed = apps.apps.iter().filter(|app| !app.saved).count();
+    let mut lines = Vec::new();
+    if failed == 0 {
+        lines.push(format!(
+            "Apps: {saved} installers saved ({already_saved} already in the backup)."
+        ));
+    } else {
+        lines.push(format!(
+            "Apps: {saved} installers saved ({already_saved} already in the backup); {failed} could not be saved."
+        ));
+    }
+    if !apps.problems.is_empty() {
+        lines.push(format!("Apps: {}", apps.problems.join(" ")));
+    }
+    lines
+}
+
 fn print_report(report: &Report) {
     println!(
         "Copied and checked {} files, {}. {} were already in the backup.",
@@ -212,6 +272,9 @@ fn print_report(report: &Report) {
                 None => println!("{label}: could not be read."),
             }
         }
+    }
+    for line in apps_summary_lines(report) {
+        println!("{line}");
     }
 }
 
@@ -325,5 +388,83 @@ mod tests {
         let wrapped_space = space.context("before copying");
         assert!(!is_lost(&wrapped_space));
         assert_eq!(finish_context(&wrapped_space), "the copy did not finish");
+    }
+
+    #[test]
+    fn apps_closing_line_and_summary_never_name_packages() {
+        use moota_engine::apps::{AppResult, AppsReport};
+
+        let secret = "com.secretbank.privateapp";
+        let none = Report::default();
+        assert!(report_ok(&none));
+        assert!(apps_summary_lines(&none).is_empty());
+        assert!(apps_closing_line(&none).contains("Apps were left out"));
+
+        let empty = Report {
+            apps: Some(AppsReport::default()),
+            ..Report::default()
+        };
+        assert!(report_ok(&empty));
+        assert!(apps_closing_line(&empty).contains("0 apps"));
+
+        let one_ok = Report {
+            apps: Some(AppsReport {
+                apps: vec![AppResult {
+                    package: secret.into(),
+                    saved: true,
+                    already_saved: false,
+                    reason: None,
+                }],
+                locked: vec![secret.into()],
+                problems: Vec::new(),
+                refused: None,
+            }),
+            ..Report::default()
+        };
+        assert!(report_ok(&one_ok));
+        let lines = apps_summary_lines(&one_ok);
+        let closing = apps_closing_line(&one_ok);
+        assert!(closing.contains("1 app has its own data"));
+        assert!(!closing.contains(secret));
+        assert!(lines.iter().all(|l| !l.contains(secret)));
+
+        let two_one_failed = Report {
+            apps: Some(AppsReport {
+                apps: vec![
+                    AppResult {
+                        package: secret.into(),
+                        saved: false,
+                        already_saved: false,
+                        reason: Some("Android would not let Moota copy one.".into()),
+                    },
+                    AppResult {
+                        package: "com.other.app".into(),
+                        saved: true,
+                        already_saved: true,
+                        reason: None,
+                    },
+                ],
+                locked: vec![secret.into(), "com.other.app".into()],
+                problems: vec!["1 line in the app list could not be read and was skipped.".into()],
+                refused: None,
+            }),
+            ..Report::default()
+        };
+        assert!(!report_ok(&two_one_failed));
+        let lines = apps_summary_lines(&two_one_failed);
+        let closing = apps_closing_line(&two_one_failed);
+        assert!(closing.contains("2 apps have their own data"));
+        assert!(!closing.contains(secret));
+        assert!(lines.iter().all(|l| !l.contains(secret)));
+
+        let refused = Report {
+            apps: Some(AppsReport {
+                refused: Some("Android would not let Moota list the apps on this phone".into()),
+                ..AppsReport::default()
+            }),
+            ..Report::default()
+        };
+        assert!(!report_ok(&refused));
+        assert!(apps_closing_line(&refused).contains("Could not list apps"));
     }
 }
