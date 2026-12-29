@@ -57,6 +57,12 @@ paths), and runs `adb version` before using it.
   Unfinished/            safe to delete
 ```
 
+Several phone paths may share one `Files/` local after duplicate copies are removed. The catalog
+keeps one checked entry per phone path, and the last entry for a path wins. When removing a copy,
+Moota first appends and syncs catalog entries pointing those phone paths at the kept file, then
+deletes the removed file. A backup that changes one path with a shared local gives it a new local
+name so the other path keeps its checked bytes.
+
 ### Messages, contacts, calls and calendar
 
 The phone's shell can read these through `content query`, always with `--user 0` so work-profile
