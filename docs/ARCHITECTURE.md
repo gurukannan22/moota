@@ -130,10 +130,16 @@ phone refuses a whole list, that kind is reported as refused and its previous fi
 
 ### WhatsApp
 
-The user's 64-digit key opens `msgstore.db.crypt15`. Keep the key in memory only. Write exports as
-one HTML file per chat with links to media in the backup, escaping every value from the database.
-PDF is made by printing that page. WhatsApp changes its format, so an unknown table or column must
-give a clear message, not wrong or missing messages. The format reference is the MIT-licensed
+The user's 64-digit key opens `msgstore.db.crypt15`. Keep the key in memory only; never write it
+into export pages. The decrypted database is temporary, read read-only with SQLite temporary data
+kept in memory, and removed after the export (failing the export if removal fails). Messages stream
+into numbered HTML pages per chat without holding a second copy of message bodies in memory,
+escaping every value from the database. Media is linked only when the backup catalog points to an
+existing file of the expected size under `Files/`; GIFs are rendered as videos when their type
+does not say otherwise, and WhatsApp Business and personal media are kept apart. PDF is made by
+printing that page. WhatsApp changes its format, so an unknown table or column must give a clear
+message, not wrong or missing messages. Newer `msgstore-increment*` files beside the backup are
+noted for the user, but Moota cannot read them yet. The format reference is the MIT-licensed
 [WhatsApp Chat Exporter](https://github.com/KnugiHK/Whatsapp-Chat-Exporter); keep its notice if
 any code is derived from it.
 
