@@ -137,7 +137,6 @@ describe("Ready", () => {
       onToggleKind={vi.fn()} onTogglePersonalKind={vi.fn()} onChooseFolder={vi.fn()} onStartBackup={vi.fn()} />);
     expect(screen.getByRole("group", { name: "Personal information" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Personal information" })).toBeTruthy();
-    expect(screen.getByText("Moota reads these from the phone and saves them in your backup folder.")).toBeTruthy();
   });
 
   it("only says Back up everything when every file and personal tile is selected", () => {

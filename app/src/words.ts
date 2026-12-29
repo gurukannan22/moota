@@ -142,9 +142,9 @@ export const TALK: Record<Stage, TalkEntry> = {
     pose: "documents",
     lines: ["Glasses on. I'm packing your documents."],
   },
-  savingMessages: { pose: "documents", lines: ["I'm saving your messages.", "Your messages are going into the backup."] },
-  savingContacts: { pose: "documents", lines: ["I'm saving your contacts.", "Your contacts are coming with me."] },
-  savingCalls: { pose: "documents", lines: ["I'm saving your call history.", "Your recent calls are coming with me."] },
+  savingMessages: { pose: "chats", lines: ["I'm saving your messages.", "Your messages are going into the backup."] },
+  savingContacts: { pose: "contacts", lines: ["I'm saving your contacts.", "Your contacts are coming with me."] },
+  savingCalls: { pose: "contacts", lines: ["I'm saving your call history.", "Your recent calls are coming with me."] },
   savingCalendar: { pose: "documents", lines: ["I'm saving your calendar.", "Your events are coming with me."] },
   chats: {
     pose: "chats",

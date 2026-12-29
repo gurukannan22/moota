@@ -3,6 +3,7 @@ use crate::errors::AppError;
 use crate::jobs::JobState;
 use moota_engine::adb::{self, Server};
 use moota_engine::backup::{self, BackupRecord, KindTotal, Phone, Progress, Report};
+use moota_engine::duplicates::{self, Choice, Found, Removed};
 use moota_engine::kinds::Kind;
 use moota_engine::personal::save::PersonalKind;
 use moota_engine::tools;
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
@@ -48,6 +50,13 @@ pub enum PhoneStatus {
 pub struct ToolProgress {
     pub done_bytes: u64,
     pub total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicatesProgress {
+    pub done: usize,
+    pub total: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +173,10 @@ fn is_final_backup_progress(progress: &Progress) -> bool {
         && progress.done_files == progress.total_files
 }
 
+fn is_final_duplicates_progress(done: usize, total: usize) -> bool {
+    done >= total
+}
+
 fn validate_folder(folder: &str) -> Result<&Path, AppError> {
     if folder.trim().is_empty() || !Path::new(folder).is_absolute() {
         return Err(AppError::bad_input(
@@ -175,6 +188,24 @@ fn validate_folder(folder: &str) -> Result<&Path, AppError> {
         return Err(AppError::bad_input("Choose a folder, not a file."));
     }
     Ok(path)
+}
+
+fn validate_backup_folder(folder: &str) -> Result<&Path, AppError> {
+    let path = validate_folder(folder)?;
+    if !path.is_dir() {
+        return Err(AppError::bad_input(
+            "This folder does not contain a Moota backup. Choose a backup folder.",
+        ));
+    }
+    match backup::read_info(path) {
+        Ok(Some(_)) => Ok(path),
+        Ok(None) => Err(AppError::bad_input(
+            "This folder does not contain a Moota backup. Choose a backup folder.",
+        )),
+        Err(_) => Err(AppError::bad_input(
+            "Could not read this backup. Check that it is a Moota backup folder made by this version of Moota.",
+        )),
+    }
 }
 
 fn path_to_string(path: &Path) -> Result<String, AppError> {
@@ -617,6 +648,135 @@ pub async fn open_backup_folder(
     })
     .await
     .map_err(|_| AppError::failed("Could not open the folder."))?
+}
+
+#[cfg(test)]
+fn find_duplicates_with(
+    jobs: &JobState,
+    folder: &str,
+    emit_progress: impl FnMut(DuplicatesProgress),
+) -> Result<Found, AppError> {
+    find_duplicates_using(
+        jobs,
+        folder,
+        |path, stopped, progress| duplicates::find(path, stopped, progress),
+        || (),
+        emit_progress,
+    )
+}
+
+fn find_duplicates_using<A, E>(
+    jobs: &JobState,
+    folder: &str,
+    find: impl FnOnce(&Path, &dyn Fn() -> bool, &mut dyn FnMut(usize, usize)) -> Result<Found, E>,
+    hold_awake: impl FnOnce() -> A,
+    mut emit_progress: impl FnMut(DuplicatesProgress),
+) -> Result<Found, AppError> {
+    let folder_path = validate_backup_folder(folder)?;
+    let guard = jobs.try_start()?;
+    // Declared after `guard` so Rust drops the sleep hold before freeing the job slot.
+    let _awake = hold_awake();
+    let stop_flag = Arc::clone(&guard.stop);
+    let stopped = move || stop_flag.load(Ordering::SeqCst);
+    let mut gate = ProgressGate::new();
+    let mut last_progress = None;
+    let result = find(folder_path, &stopped, &mut |done, total| {
+        let current = DuplicatesProgress { done, total };
+        if gate.should_send(Instant::now(), is_final_duplicates_progress(done, total)) {
+            last_progress = None;
+            emit_progress(current);
+        } else {
+            last_progress = Some(current);
+        }
+    });
+    match result {
+        Ok(found) => {
+            if let Some(final_progress) = last_progress {
+                emit_progress(final_progress);
+            }
+            Ok(found)
+        }
+        Err(_) if guard.stop.load(Ordering::SeqCst) => Err(AppError::stopped()),
+        Err(_) => Err(AppError::failed(
+            "Could not check this backup for duplicate copies. Check the folder and try again.",
+        )),
+    }
+}
+
+#[cfg(test)]
+fn remove_duplicates_with(
+    jobs: &JobState,
+    folder: &str,
+    choices: &[Choice],
+) -> Result<Removed, AppError> {
+    remove_duplicates_using(jobs, folder, choices, duplicates::remove, || ())
+}
+
+fn remove_duplicates_using<A, E>(
+    jobs: &JobState,
+    folder: &str,
+    choices: &[Choice],
+    remove: impl FnOnce(&Path, &[Choice], &dyn Fn() -> bool) -> Result<Removed, E>,
+    hold_awake: impl FnOnce() -> A,
+) -> Result<Removed, AppError> {
+    let folder_path = validate_backup_folder(folder)?;
+    if choices.is_empty() {
+        return Err(AppError::bad_input("Choose at least one copy to remove."));
+    }
+    let guard = jobs.try_start()?;
+    // Declared after `guard` so Rust drops the sleep hold before freeing the job slot.
+    let _awake = hold_awake();
+    let stop_flag = Arc::clone(&guard.stop);
+    let stopped = move || stop_flag.load(Ordering::SeqCst);
+    remove(folder_path, choices, &stopped).map_err(|_| {
+        AppError::failed(
+            "Could not remove the chosen copies. Close any other backup window, find copies again, and try once more.",
+        )
+    })
+}
+
+#[tauri::command]
+pub async fn find_duplicates(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, JobState>,
+    folder: String,
+) -> Result<Found, AppError> {
+    let jobs = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        find_duplicates_using(
+            &jobs,
+            &folder,
+            |path, stopped, progress| duplicates::find(path, stopped, progress),
+            Awake::hold,
+            |progress| {
+                let _ = app.emit("duplicatesProgress", progress);
+            },
+        )
+    })
+    .await
+    .map_err(|_| {
+        AppError::failed(
+            "Could not check this backup for duplicate copies. Check the folder and try again.",
+        )
+    })?
+}
+
+#[tauri::command]
+pub async fn remove_duplicates(
+    state: tauri::State<'_, JobState>,
+    folder: String,
+    choices: Vec<Choice>,
+) -> Result<Removed, AppError> {
+    let jobs = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        remove_duplicates_using(&jobs, &folder, &choices, duplicates::remove, Awake::hold)
+    })
+    .await
+    .map_err(|_| {
+        AppError::failed(
+            "Could not remove the chosen copies. Close any other backup window, find copies again, and try once more.",
+        )
+    })?
 }
 
 #[tauri::command]
@@ -1727,6 +1887,657 @@ mod tests {
                 "personal": [],
                 "personalLeftOut": [],
                 "folder": "dest"
+            })
+        );
+    }
+
+    fn make_backup_with_files(files: &[(&[u8], &[u8], u64)]) -> (tempfile::TempDir, String) {
+        let phone = FakePhone::start();
+        for (path, bytes, modified) in files {
+            phone.put(path, bytes, *modified);
+        }
+        let server = Server::new(phone.addr());
+        let jobs = JobState::new();
+        let dest = tempfile::tempdir().unwrap();
+        let folder = backup_folder(&dest);
+        let report =
+            start_backup_with(&server, &jobs, phone.serial(), &folder, &Kind::ALL, |_| {}).unwrap();
+        assert!(report.report.finished);
+        (dest, folder)
+    }
+
+    #[test]
+    fn find_and_remove_duplicates_succeed_on_small_backup() {
+        let (dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/DCIM/a.jpg", b"same-data", 2),
+            (b"/storage/emulated/0/Pictures/b.jpg", b"same-data", 1),
+            (b"/storage/emulated/0/Download/unique.txt", b"only-one", 3),
+        ]);
+        let jobs = JobState::new();
+        let mut events = Vec::new();
+        let found = find_duplicates_with(&jobs, &folder, |p| events.push(p)).unwrap();
+        assert_eq!(found.groups.len(), 1);
+        assert_eq!(found.freeable_bytes, 9);
+        assert_eq!(found.changed_files, 0);
+        let group = &found.groups[0];
+        assert_eq!(group.copies.len(), 2);
+        let keep_copy = group.copies.iter().find(|c| c.id == group.keep).unwrap();
+        assert_eq!(keep_copy.local, "Internal storage/DCIM/a.jpg");
+        let remove_copy = group.copies.iter().find(|c| c.id != group.keep).unwrap();
+        assert_eq!(
+            events.last(),
+            Some(&DuplicatesProgress { done: 2, total: 2 })
+        );
+        assert!(!jobs.is_running());
+
+        let choice = Choice {
+            group_id: group.id.clone(),
+            keep: group.keep.clone(),
+            remove: vec![remove_copy.id.clone()],
+        };
+        let removed = remove_duplicates_with(&jobs, &folder, &[choice]).unwrap();
+        assert_eq!(removed.count, 1);
+        assert_eq!(removed.bytes_freed, 9);
+        assert!(!removed.stopped);
+        assert!(removed.skipped.is_empty());
+        assert!(!jobs.is_running());
+        assert!(
+            !dest
+                .path()
+                .join("Files/Internal storage/Pictures/b.jpg")
+                .exists()
+        );
+        assert!(
+            dest.path()
+                .join("Files/Internal storage/DCIM/a.jpg")
+                .exists()
+        );
+
+        let after = find_duplicates_with(&jobs, &folder, |_| {}).unwrap();
+        assert!(after.groups.is_empty());
+    }
+
+    #[test]
+    fn duplicates_and_backup_block_each_other_as_busy() {
+        let phone = FakePhone::start();
+        let server = Server::new(phone.addr());
+        let (_dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/a.jpg", b"same", 1),
+            (b"/storage/emulated/0/b.jpg", b"same", 2),
+        ]);
+        let sample_choice = Choice {
+            group_id: "g".into(),
+            keep: "k".into(),
+            remove: vec!["r".into()],
+        };
+
+        // Backup slot held -> find and remove both answer busy and never take awake.
+        let jobs = JobState::new();
+        let tracker = AwakeTracker::new(jobs.clone());
+        let backup_guard = jobs.try_start().unwrap();
+        let err = find_duplicates_using(
+            &jobs,
+            &folder,
+            |_, _, _| Ok::<Found, ()>(Found::default()),
+            || tracker.hold(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+        let err = remove_duplicates_using(
+            &jobs,
+            &folder,
+            std::slice::from_ref(&sample_choice),
+            |_, _, _| Ok::<Removed, ()>(Removed::default()),
+            || tracker.hold(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+        assert_eq!(tracker.taken(), 0);
+        drop(backup_guard);
+
+        // Find running -> backup and remove both answer busy.
+        find_duplicates_using(
+            &jobs,
+            &folder,
+            |_, _, _| {
+                let err =
+                    start_backup_with(&server, &jobs, phone.serial(), &folder, &Kind::ALL, |_| {})
+                        .unwrap_err();
+                assert_eq!(err.code, ErrorCode::Busy);
+                let err =
+                    remove_duplicates_with(&jobs, &folder, std::slice::from_ref(&sample_choice))
+                        .unwrap_err();
+                assert_eq!(err.code, ErrorCode::Busy);
+                Ok::<Found, ()>(Found::default())
+            },
+            || (),
+            |_| {},
+        )
+        .unwrap();
+
+        // Remove running -> backup and find both answer busy.
+        remove_duplicates_using(
+            &jobs,
+            &folder,
+            std::slice::from_ref(&sample_choice),
+            |_, _, _| {
+                let err =
+                    start_backup_with(&server, &jobs, phone.serial(), &folder, &Kind::ALL, |_| {})
+                        .unwrap_err();
+                assert_eq!(err.code, ErrorCode::Busy);
+                let err = find_duplicates_with(&jobs, &folder, |_| {}).unwrap_err();
+                assert_eq!(err.code, ErrorCode::Busy);
+                Ok::<Removed, ()>(Removed::default())
+            },
+            || (),
+        )
+        .unwrap();
+        assert!(!jobs.is_running());
+    }
+
+    #[test]
+    fn duplicates_refuse_relative_folder_and_non_backup_folder() {
+        let jobs = JobState::new();
+        let sample_choice = Choice {
+            group_id: "g".into(),
+            keep: "k".into(),
+            remove: vec!["r".into()],
+        };
+
+        // Relative path.
+        for err in [
+            find_duplicates_with(&jobs, "relative/backup", |_| {}).unwrap_err(),
+            remove_duplicates_with(
+                &jobs,
+                "relative/backup",
+                std::slice::from_ref(&sample_choice),
+            )
+            .unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::BadInput);
+            assert_eq!(err.message, "Choose a full folder path on this computer.");
+        }
+
+        // File in place of a folder.
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-folder");
+        std::fs::write(&file, b"x").unwrap();
+        let file_text = file.to_string_lossy().into_owned();
+        for err in [
+            find_duplicates_with(&jobs, &file_text, |_| {}).unwrap_err(),
+            remove_duplicates_with(&jobs, &file_text, std::slice::from_ref(&sample_choice))
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::BadInput);
+            assert_eq!(err.message, "Choose a folder, not a file.");
+            assert!(!err.message.contains(&file_text));
+        }
+
+        // Missing folder (must not be created).
+        let missing = root.path().join("missing-backup");
+        let missing_text = missing.to_string_lossy().into_owned();
+        for err in [
+            find_duplicates_with(&jobs, &missing_text, |_| {}).unwrap_err(),
+            remove_duplicates_with(&jobs, &missing_text, std::slice::from_ref(&sample_choice))
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::BadInput);
+            assert!(err.message.contains("does not contain a Moota backup"));
+            assert!(!err.message.contains("missing-backup"));
+        }
+        assert!(!missing.exists());
+
+        // Empty folder (must not get in-use.lock).
+        let empty = root.path().join("empty-dir");
+        std::fs::create_dir(&empty).unwrap();
+        let empty_text = empty.to_string_lossy().into_owned();
+        for err in [
+            find_duplicates_with(&jobs, &empty_text, |_| {}).unwrap_err(),
+            remove_duplicates_with(&jobs, &empty_text, std::slice::from_ref(&sample_choice))
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::BadInput);
+            assert!(err.message.contains("does not contain a Moota backup"));
+            assert!(!err.message.contains("empty-dir"));
+        }
+        assert!(!empty.join("in-use.lock").exists());
+
+        // Folder with catalog.jsonl but no moota.json.
+        let no_info = root.path().join("catalog-only");
+        std::fs::create_dir(&no_info).unwrap();
+        std::fs::write(no_info.join("catalog.jsonl"), b"").unwrap();
+        let no_info_text = no_info.to_string_lossy().into_owned();
+        for err in [
+            find_duplicates_with(&jobs, &no_info_text, |_| {}).unwrap_err(),
+            remove_duplicates_with(&jobs, &no_info_text, std::slice::from_ref(&sample_choice))
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::BadInput);
+            assert!(err.message.contains("does not contain a Moota backup"));
+            assert!(!err.message.contains("catalog-only"));
+        }
+        assert!(!no_info.join("in-use.lock").exists());
+
+        // Folder with damaged moota.json.
+        let corrupt = root.path().join("corrupt-backup");
+        std::fs::create_dir(&corrupt).unwrap();
+        std::fs::write(corrupt.join("moota.json"), b"{broken").unwrap();
+        let corrupt_text = corrupt.to_string_lossy().into_owned();
+        for err in [
+            find_duplicates_with(&jobs, &corrupt_text, |_| {}).unwrap_err(),
+            remove_duplicates_with(&jobs, &corrupt_text, std::slice::from_ref(&sample_choice))
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.code, ErrorCode::BadInput);
+            assert!(err.message.contains("Could not read this backup"));
+            assert!(!err.message.contains("corrupt-backup"));
+        }
+        assert!(!corrupt.join("in-use.lock").exists());
+        assert!(!jobs.is_running());
+    }
+
+    #[test]
+    fn remove_duplicates_refuses_empty_choices_without_running() {
+        let (dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/a.jpg", b"same", 1),
+            (b"/storage/emulated/0/b.jpg", b"same", 2),
+        ]);
+        let jobs = JobState::new();
+        let tracker = AwakeTracker::new(jobs.clone());
+        let mut called = false;
+        let err = remove_duplicates_using(
+            &jobs,
+            &folder,
+            &[],
+            |_, _, _| {
+                called = true;
+                Ok::<Removed, ()>(Removed::default())
+            },
+            || tracker.hold(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput);
+        assert_eq!(err.message, "Choose at least one copy to remove.");
+        assert!(!called);
+        assert_eq!(tracker.taken(), 0);
+        assert!(!jobs.is_running());
+        assert!(dest.path().join("Files/Internal storage/a.jpg").exists());
+        assert!(dest.path().join("Files/Internal storage/b.jpg").exists());
+    }
+
+    #[test]
+    fn find_duplicates_stop_returns_stopped_never_empty_list() {
+        let (_dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/a.jpg", b"same", 1),
+            (b"/storage/emulated/0/b.jpg", b"same", 2),
+            (b"/storage/emulated/0/c.jpg", b"same", 3),
+            (b"/storage/emulated/0/d.jpg", b"same", 4),
+        ]);
+        let jobs = JobState::new();
+        let stopped_once = AtomicBool::new(false);
+        let err = find_duplicates_with(&jobs, &folder, |_| {
+            if !stopped_once.swap(true, Ordering::SeqCst) {
+                jobs.stop();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Stopped);
+        assert!(!jobs.is_running());
+
+        let found = find_duplicates_with(&jobs, &folder, |_| {}).unwrap();
+        assert_eq!(found.groups.len(), 1);
+        assert_eq!(found.groups[0].copies.len(), 4);
+    }
+
+    #[test]
+    fn remove_duplicates_stop_returns_partial_removed_with_honest_count() {
+        let (dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/DCIM/a.jpg", b"same-6", 1),
+            (b"/storage/emulated/0/b.jpg", b"same-6", 2),
+            (b"/storage/emulated/0/c.jpg", b"same-6", 3),
+            (b"/storage/emulated/0/d.jpg", b"same-6", 4),
+        ]);
+        let jobs = JobState::new();
+        let found = find_duplicates_with(&jobs, &folder, |_| {}).unwrap();
+        let group = &found.groups[0];
+        let to_remove: Vec<String> = group
+            .copies
+            .iter()
+            .filter(|c| c.id != group.keep)
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(to_remove.len(), 3);
+        let choice = Choice {
+            group_id: group.id.clone(),
+            keep: group.keep.clone(),
+            remove: to_remove,
+        };
+        let checks = std::cell::Cell::new(0usize);
+        let removed = remove_duplicates_using(
+            &jobs,
+            &folder,
+            &[choice],
+            |path, ch, stopped| {
+                duplicates::remove(path, ch, &|| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() > 1 {
+                        jobs.stop();
+                    }
+                    stopped()
+                })
+            },
+            || (),
+        )
+        .unwrap();
+        assert!(removed.stopped);
+        assert_eq!(removed.count, 1);
+        assert_eq!(removed.bytes_freed, 6);
+        assert_eq!(removed.skipped.len(), 2);
+        assert!(!jobs.is_running());
+
+        let remaining_on_disk = ["DCIM/a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+            .iter()
+            .filter(|name| {
+                dest.path()
+                    .join("Files/Internal storage")
+                    .join(name)
+                    .exists()
+            })
+            .count();
+        assert_eq!(remaining_on_disk, 3);
+        assert!(
+            dest.path()
+                .join("Files/Internal storage/DCIM/a.jpg")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn find_duplicates_throttles_and_always_sends_final_progress_update() {
+        let (_dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/a.jpg", b"same", 1),
+            (b"/storage/emulated/0/b.jpg", b"same", 2),
+            (b"/storage/emulated/0/c.jpg", b"same", 3),
+            (b"/storage/emulated/0/d.jpg", b"same", 4),
+        ]);
+        let jobs = JobState::new();
+
+        // Deterministic check that intermediate rapid updates are throttled and final is sent.
+        let mut rapid = Vec::new();
+        find_duplicates_using(
+            &jobs,
+            &folder,
+            |_, _, progress| {
+                for done in 1..=4 {
+                    progress(done, 4);
+                }
+                Ok::<Found, ()>(Found::default())
+            },
+            || (),
+            |p| rapid.push(p),
+        )
+        .unwrap();
+        assert_eq!(
+            rapid,
+            vec![
+                DuplicatesProgress { done: 1, total: 4 },
+                DuplicatesProgress { done: 4, total: 4 },
+            ]
+        );
+
+        // Held-back non-final update is also flushed when find completes cleanly.
+        let mut flushed = Vec::new();
+        find_duplicates_using(
+            &jobs,
+            &folder,
+            |_, _, progress| {
+                progress(1, 4);
+                progress(2, 4);
+                Ok::<Found, ()>(Found::default())
+            },
+            || (),
+            |p| flushed.push(p),
+        )
+        .unwrap();
+        assert_eq!(
+            flushed,
+            vec![
+                DuplicatesProgress { done: 1, total: 4 },
+                DuplicatesProgress { done: 2, total: 4 },
+            ]
+        );
+
+        // Real find also delivers the first and final updates.
+        let mut real_events = Vec::new();
+        find_duplicates_with(&jobs, &folder, |p| real_events.push(p)).unwrap();
+        assert_eq!(
+            real_events.first(),
+            Some(&DuplicatesProgress { done: 1, total: 4 })
+        );
+        assert_eq!(
+            real_events.last(),
+            Some(&DuplicatesProgress { done: 4, total: 4 })
+        );
+    }
+
+    #[test]
+    fn stop_and_close_waits_for_remove_duplicates() {
+        use std::sync::mpsc;
+        let (_dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/a.jpg", b"same", 1),
+            (b"/storage/emulated/0/b.jpg", b"same", 2),
+        ]);
+        let jobs = JobState::new();
+        let found = find_duplicates_with(&jobs, &folder, |_| {}).unwrap();
+        let group = &found.groups[0];
+        let choice = Choice {
+            group_id: group.id.clone(),
+            keep: group.keep.clone(),
+            remove: group
+                .copies
+                .iter()
+                .filter(|c| c.id != group.keep)
+                .map(|c| c.id.clone())
+                .collect(),
+        };
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_jobs = jobs.clone();
+        let worker_folder = folder.clone();
+        let worker = thread::spawn(move || {
+            remove_duplicates_using(
+                &worker_jobs,
+                &worker_folder,
+                &[choice],
+                |_path, _choices, stopped| {
+                    let _ = started_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok::<Removed, ()>(Removed {
+                        count: 1,
+                        bytes_freed: 4,
+                        stopped: stopped(),
+                        skipped: Vec::new(),
+                    })
+                },
+                || (),
+            )
+            .unwrap()
+        });
+
+        started_rx.recv().unwrap();
+        assert_eq!(jobs.close_action(), crate::jobs::CloseAction::Ask);
+        let closer_jobs = jobs.clone();
+        let closer = thread::spawn(move || {
+            closer_jobs.close_and_wait();
+        });
+
+        let mut saw_closing = false;
+        for _ in 0..100 {
+            if matches!(
+                jobs.try_start(),
+                Err(ref err) if err.code == ErrorCode::Busy && err.message == "Moota is closing."
+            ) {
+                saw_closing = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_closing);
+        assert!(!jobs.is_exit_allowed());
+
+        release_tx.send(()).unwrap();
+        let removed = worker.join().unwrap();
+        closer.join().unwrap();
+
+        assert!(removed.stopped);
+        assert_eq!(removed.count, 1);
+        assert!(jobs.is_exit_allowed());
+        assert!(!jobs.is_running());
+    }
+
+    #[test]
+    fn duplicate_errors_never_leak_paths_names_or_ids() {
+        let (_dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/a.jpg", b"same", 1),
+            (b"/storage/emulated/0/b.jpg", b"same", 2),
+        ]);
+        let jobs = JobState::new();
+        let leaked = format!("{folder}/private_photo.jpg id=secret123");
+
+        let find_err = find_duplicates_using(
+            &jobs,
+            &folder,
+            |_, _, _| Err::<Found, _>(leaked.clone()),
+            || (),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(find_err.code, ErrorCode::Failed);
+        assert!(!find_err.message.contains(&folder));
+        assert!(!find_err.message.contains("private_photo"));
+        assert!(!find_err.message.contains("secret123"));
+
+        let choice = Choice {
+            group_id: "group-secret".into(),
+            keep: "keep-secret".into(),
+            remove: vec!["remove-secret".into()],
+        };
+        let remove_err = remove_duplicates_using(
+            &jobs,
+            &folder,
+            &[choice],
+            |_, _, _| Err::<Removed, _>(leaked.clone()),
+            || (),
+        )
+        .unwrap_err();
+        assert_eq!(remove_err.code, ErrorCode::Failed);
+        assert!(!remove_err.message.contains(&folder));
+        assert!(!remove_err.message.contains("private_photo"));
+        assert!(!remove_err.message.contains("secret123"));
+        assert!(!remove_err.message.contains("group-secret"));
+    }
+
+    #[test]
+    fn awake_hold_covers_duplicates_jobs_and_releases_before_slot() {
+        let (_dest, folder) = make_backup_with_files(&[
+            (b"/storage/emulated/0/a.jpg", b"same", 1),
+            (b"/storage/emulated/0/b.jpg", b"same", 2),
+        ]);
+        let jobs = JobState::new();
+        let find_tracker = AwakeTracker::new(jobs.clone());
+        let found = find_duplicates_using(
+            &jobs,
+            &folder,
+            |path, stopped, progress| {
+                assert_eq!(find_tracker.held(), 1);
+                duplicates::find(path, stopped, progress)
+            },
+            || find_tracker.hold(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(find_tracker.taken(), 1);
+        assert_eq!(find_tracker.held(), 0);
+        assert!(find_tracker.dropped_while_slot_taken());
+        assert!(!jobs.is_running());
+
+        let group = &found.groups[0];
+        let choice = Choice {
+            group_id: group.id.clone(),
+            keep: group.keep.clone(),
+            remove: group
+                .copies
+                .iter()
+                .filter(|c| c.id != group.keep)
+                .map(|c| c.id.clone())
+                .collect(),
+        };
+        let remove_tracker = AwakeTracker::new(jobs.clone());
+        let removed = remove_duplicates_using(
+            &jobs,
+            &folder,
+            &[choice],
+            |path, ch, stopped| {
+                assert_eq!(remove_tracker.held(), 1);
+                duplicates::remove(path, ch, stopped)
+            },
+            || remove_tracker.hold(),
+        )
+        .unwrap();
+        assert_eq!(removed.count, 1);
+        assert_eq!(remove_tracker.taken(), 1);
+        assert_eq!(remove_tracker.held(), 0);
+        assert!(remove_tracker.dropped_while_slot_taken());
+        assert!(!jobs.is_running());
+    }
+
+    #[test]
+    fn duplicates_types_serialize_with_exact_camel_case_json() {
+        assert_eq!(
+            serde_json::to_value(DuplicatesProgress { done: 2, total: 5 }).unwrap(),
+            serde_json::json!({ "done": 2, "total": 5 })
+        );
+        assert_eq!(
+            serde_json::to_value(Found {
+                groups: vec![],
+                freeable_bytes: 12,
+                changed_files: 3,
+            })
+            .unwrap(),
+            serde_json::json!({
+                "groups": [],
+                "freeableBytes": 12,
+                "changedFiles": 3
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Choice {
+                group_id: "g1".into(),
+                keep: "k1".into(),
+                remove: vec!["r1".into()],
+            })
+            .unwrap(),
+            serde_json::json!({
+                "groupId": "g1",
+                "keep": "k1",
+                "remove": ["r1"]
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Removed {
+                count: 1,
+                bytes_freed: 99,
+                stopped: true,
+                skipped: vec![],
+            })
+            .unwrap(),
+            serde_json::json!({
+                "count": 1,
+                "bytesFreed": 99,
+                "stopped": true,
+                "skipped": []
             })
         );
     }

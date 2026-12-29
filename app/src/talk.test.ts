@@ -440,20 +440,28 @@ describe("stageOf", () => {
 });
 
 describe("poseOf", () => {
-  it("uses the documents pose during personal progress even when file progress is photos", () => {
-    const state: FlowState = {
-      step: "copying",
-      phone,
-      folder: "/backup",
-      kinds: ["photos"],
-      personal: ["contacts"],
-      progress: { ...baseProgress, kind: "photos", personal: { kind: "contacts" } },
-      pausing: true,
-    };
-    expect(poseOf(state, "savingContacts")).toBe("documents");
-    // Pausing keeps the pose of the work, so only the progress can tell it apart here.
-    expect(poseOf(state, "pausing")).toBe("documents");
-  });
+  it.each([
+    ["messages", "savingMessages", "chats"],
+    ["contacts", "savingContacts", "contacts"],
+    ["calls", "savingCalls", "contacts"],
+    ["calendar", "savingCalendar", "documents"],
+  ] as const)(
+    "gives %s its own pose, also while pausing",
+    (kind, stage, pose) => {
+      const state: FlowState = {
+        step: "copying",
+        phone,
+        folder: "/backup",
+        kinds: ["photos"],
+        personal: [kind],
+        progress: { ...baseProgress, kind: "photos", personal: { kind } },
+        pausing: true,
+      };
+      expect(poseOf(state, stage)).toBe(pose);
+      // Pausing keeps the pose of the work, so only the progress can tell it apart here.
+      expect(poseOf(state, "pausing")).toBe(pose);
+    },
+  );
 
   it("keeps the copying kind pose or uses looking when progress is null", () => {
     expect(

@@ -11,10 +11,10 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: var(--space-6) var(--space-8) var(--space-4);
+  padding: var(--space-4) var(--space-8);
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: var(--space-3);
 }
 
 .header {
@@ -43,11 +43,6 @@
 .personalHeading {
   margin: 0;
   font-size: 18px;
-}
-
-.personalNote {
-  color: var(--muted);
-  font-size: 14px;
 }
 
 .tiles {
@@ -92,14 +87,17 @@
   accent-color: var(--teal);
 }
 
+/* The count and the size share a line, so the folder stays in view in the usual window. */
 .tileText {
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-wrap: wrap;
+  column-gap: var(--space-2);
+  row-gap: 2px;
 }
 
 .tileName {
+  flex-basis: 100%;
   font-weight: 600;
   color: var(--ink);
 }

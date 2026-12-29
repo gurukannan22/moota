@@ -186,7 +186,8 @@ from Rust only (no dialog permissions are granted to the web page).
 | `browse(folder, kind, search, page)` | One page of items |
 | `restore(serial, folder, kinds)` | Report |
 | `export_chats(folder, key)` | Where the export is |
-| `find_duplicates(folder)`, `remove_duplicates(folder, ids)` | Groups; space freed |
+| `find_duplicates(folder)` | Groups, freeable bytes, and changed file count, with `duplicatesProgress` events `{ done, total }` |
+| `remove_duplicates(folder, choices)` | Removed count, space freed, `stopped`, and skipped copies |
 | `open_iphone_backup(folder, password)` | Contents |
 
 Long jobs send a `progress` event at most ten times a second:
@@ -194,7 +195,8 @@ Long jobs send a `progress` event at most ten times a second:
 data reads, `personal` names the list being read and may include counts for countable work such as
 attachments; it does not claim a total for provider reads. File progress keeps the existing fields
 and omits `personal`. Tool downloads send
-`tool-progress` events: `{ doneBytes, totalBytes }`. Only one job runs at a time. Closing the window
+`tool-progress` events: `{ doneBytes, totalBytes }`. Finding duplicates sends
+`duplicatesProgress` events: `{ done, total }`. Only one job runs at a time. Closing the window
 or choosing Quit (Cmd+Q) during a job holds the close back, emits `close-asked`, and waits for
 `stop_and_close` to stop it safely. On macOS the Quit menu item is a custom item so it goes through
 the same check (the predefined Quit item calls terminate directly and bypasses `ExitRequested`);

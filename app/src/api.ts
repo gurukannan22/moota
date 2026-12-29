@@ -120,6 +120,49 @@ export interface ToolProgress {
   totalBytes: number | null;
 }
 
+export interface DuplicateCopy {
+  id: string;
+  local: string;
+  modified: number;
+  kind: Kind;
+}
+
+export interface DuplicateGroup {
+  id: string;
+  size: number;
+  keep: string;
+  copies: DuplicateCopy[];
+}
+
+export interface DuplicatesFound {
+  groups: DuplicateGroup[];
+  freeableBytes: number;
+  changedFiles: number;
+}
+
+export interface DuplicateChoice {
+  groupId: string;
+  keep: string;
+  remove: string[];
+}
+
+export interface DuplicateSkipped {
+  id: string;
+  reason: string;
+}
+
+export interface DuplicatesRemoved {
+  count: number;
+  bytesFreed: number;
+  stopped: boolean;
+  skipped: DuplicateSkipped[];
+}
+
+export interface DuplicatesProgress {
+  done: number;
+  total: number;
+}
+
 export type UnlistenFn = () => void;
 
 export interface Api {
@@ -137,9 +180,17 @@ export interface Api {
   checkFolder: (folder: string) => Promise<Destination>;
   openBackupFolder: () => Promise<void>;
   stopAndClose: () => Promise<void>;
+  findDuplicates: (folder: string) => Promise<DuplicatesFound>;
+  removeDuplicates: (
+    folder: string,
+    choices: DuplicateChoice[],
+  ) => Promise<DuplicatesRemoved>;
   onProgress: (handler: (progress: Progress) => void) => Promise<UnlistenFn>;
   onToolProgress: (
     handler: (progress: ToolProgress) => void,
+  ) => Promise<UnlistenFn>;
+  onDuplicatesProgress: (
+    handler: (progress: DuplicatesProgress) => void,
   ) => Promise<UnlistenFn>;
   onCloseAsked: (handler: () => void) => Promise<UnlistenFn>;
 }
@@ -185,12 +236,20 @@ export const api: Api = {
   checkFolder: (folder) => invoke<Destination>("check_folder", { folder }),
   openBackupFolder: () => invoke<void>("open_backup_folder"),
   stopAndClose: () => invoke<void>("stop_and_close"),
+  findDuplicates: (folder) =>
+    invoke<DuplicatesFound>("find_duplicates", { folder }),
+  removeDuplicates: (folder, choices) =>
+    invoke<DuplicatesRemoved>("remove_duplicates", { folder, choices }),
   onProgress: (handler) =>
     listen<Progress>("progress", (event) => {
       handler(event.payload);
     }),
   onToolProgress: (handler) =>
     listen<ToolProgress>("tool-progress", (event) => {
+      handler(event.payload);
+    }),
+  onDuplicatesProgress: (handler) =>
+    listen<DuplicatesProgress>("duplicatesProgress", (event) => {
       handler(event.payload);
     }),
   onCloseAsked: (handler) =>
