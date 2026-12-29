@@ -2,7 +2,7 @@
 //! data Android keeps locked away from a computer.
 
 use crate::adb::{quote, Error, Server, ShellOutput, Sync, MAX_COMMAND, MAX_PATH};
-use crate::folder::{put_in_place, Parts};
+use crate::folder::{free_older_path, put_in_place, Parts};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,15 +21,24 @@ const MAX_FETCH_ATTEMPTS: usize = 2;
 
 const LIST_REFUSED: &str = "Android would not let Moota list the apps on this phone";
 const PATH_REFUSED: &str = "Android would not let Moota read this app's installer location.";
-const REMOVED_REASON: &str = "This app was removed from the phone before it could be saved.";
+const REMOVED_REASON: &str =
+    "Android no longer lists an installer for this app. It may have been removed from the phone.";
 const BAD_PATH_REASON: &str = "Android returned an installer path Moota could not use.";
 const CASE_COLLISION_REASON: &str =
     "Two installer files for this app have the same name or differ only in letter case.";
+const PACKAGE_CASE_COLLISION_REASON: &str =
+    "Another app has the same name apart from capital letters, so this one could not be saved.";
 const SIZE_READ_REASON: &str = "The phone could not check the size of this app's installer files.";
 const COPY_REFUSED_REASON: &str = "Android would not let Moota copy one of this app's installers.";
 const CHANGED_REASON: &str = "An installer file kept changing while it was being copied.";
 const CHECK_REFUSED_REASON: &str =
     "The phone could not check this app's installer files after copying.";
+const MOVE_OLD_REASON: &str = "could not move the previous copy of an app to Older versions. \
+     Check free space and folder permissions";
+const PLACE_APK_REASON: &str = "could not save an app's installer files in the backup folder. \
+     Check free space and folder permissions";
+const PLACE_MANIFEST_REASON: &str = "could not save an app's details in the backup folder. \
+     Check free space and folder permissions";
 
 const RESERVED_STEMS: [&str; 22] = [
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -89,6 +98,13 @@ pub struct AppResult {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppsProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppsReport {
@@ -124,7 +140,7 @@ enum FetchOutcome {
 /// app is always recorded in `report.locked` because Android keeps private app data locked.
 pub fn save_apps(server: &Server, serial: &str, folder: &Path, stamp: &str) -> Result<AppsReport> {
     let mut report = AppsReport::default();
-    save_apps_into(server, serial, folder, stamp, &mut report)?;
+    save_apps_into(server, serial, folder, stamp, &mut report, &mut |_| {})?;
     Ok(report)
 }
 
@@ -136,6 +152,7 @@ pub(crate) fn save_apps_into(
     folder: &Path,
     stamp: &str,
     report: &mut AppsReport,
+    progress: &mut dyn FnMut(&AppsProgress),
 ) -> Result<()> {
     server.check_stopped()?;
     let list = match list_packages(server, serial) {
@@ -155,6 +172,9 @@ pub(crate) fn save_apps_into(
         "lines in the app list could not be read and were skipped.",
     );
 
+    let total = list.packages.len();
+    progress(&AppsProgress { done: 0, total });
+
     if list.packages.is_empty() {
         return Ok(());
     }
@@ -162,20 +182,30 @@ pub(crate) fn save_apps_into(
     let mut parts = Parts::open(folder)?;
     let mut sync: Option<Sync> = None;
     let mut bad_path_lines = 0usize;
+    let mut seen_packages_lower = HashSet::with_capacity(total);
 
-    for package in &list.packages {
+    for (index, package) in list.packages.iter().enumerate() {
         server.check_stopped()?;
-        let outcome = save_one_app(
-            server,
-            serial,
-            folder,
-            stamp,
-            &mut parts,
-            &mut sync,
-            package,
-            &mut bad_path_lines,
-        )?;
+        // Android distinguishes package names by case, while Mac and Windows folders do not.
+        let outcome = if seen_packages_lower.insert(package.to_ascii_lowercase()) {
+            save_one_app(
+                server,
+                serial,
+                folder,
+                stamp,
+                &mut parts,
+                &mut sync,
+                package,
+                &mut bad_path_lines,
+            )?
+        } else {
+            failed_app(package, PACKAGE_CASE_COLLISION_REASON)
+        };
         report.apps.push(outcome);
+        progress(&AppsProgress {
+            done: index + 1,
+            total,
+        });
     }
 
     push_counted(
@@ -580,7 +610,18 @@ fn save_one_app(
         .map(|(apk, &size)| (apk.file_name.clone(), size))
         .collect();
 
-    if is_already_saved(&app_dir, package, &expected_pairs, version.version_code) {
+    let already_saved =
+        if is_already_saved(&app_dir, package, &expected_pairs, version.version_code) {
+            if version.version_code.is_some() {
+                true
+            } else {
+                // Without a version code, equal sizes alone could miss a replaced installer.
+                already_saved_sums_match(server, serial, &app_dir, &parsed.files, &initial_sizes)?
+            }
+        } else {
+            false
+        };
+    if already_saved {
         return Ok(AppResult {
             package: package.to_string(),
             saved: true,
@@ -650,32 +691,38 @@ fn save_one_app(
         return Err(err.into());
     }
 
-    for item in staged {
+    if let Err(err) = move_previous_app_away(folder, stamp, &app_dir, package) {
+        let _ = parts.delete(&manifest_part);
+        for item in staged {
+            let _ = parts.delete(&item.part);
+        }
+        return Err(err);
+    }
+
+    for (idx, item) in staged.iter().enumerate() {
         let target = app_dir.join(&item.name);
         let older_local = format!("{APPS_DIR}/{package}/{}", item.name);
-        put_in_place(folder, stamp, &older_local, &item.part, &target).map_err(|_| {
-            anyhow::anyhow!(
-                "could not save an app's installer files in the backup folder. \
-                 Check free space and folder permissions"
-            )
-        })?;
+        if let Err(err) = put_in_place(folder, stamp, &older_local, &item.part, &target) {
+            let _ = parts.delete(&manifest_part);
+            for rest in &staged[idx..] {
+                let _ = parts.delete(&rest.part);
+            }
+            return Err(safe_io_error(err, PLACE_APK_REASON));
+        }
         parts.placed(&item.part);
     }
     let manifest_target = app_dir.join(APP_JSON);
     let manifest_older = format!("{APPS_DIR}/{package}/{APP_JSON}");
-    put_in_place(
+    if let Err(err) = put_in_place(
         folder,
         stamp,
         &manifest_older,
         &manifest_part,
         &manifest_target,
-    )
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "could not save an app's details in the backup folder. \
-             Check free space and folder permissions"
-        )
-    })?;
+    ) {
+        let _ = parts.delete(&manifest_part);
+        return Err(safe_io_error(err, PLACE_MANIFEST_REASON));
+    }
     parts.placed(&manifest_part);
 
     Ok(AppResult {
@@ -684,6 +731,109 @@ fn save_one_app(
         already_saved: false,
         reason: None,
     })
+}
+
+fn already_saved_sums_match(
+    server: &Server,
+    serial: &str,
+    app_dir: &Path,
+    files: &[ApkPath],
+    sizes: &[u64],
+) -> crate::adb::Result<bool> {
+    let Some(manifest) = read_app_manifest(&app_dir.join(APP_JSON)) else {
+        return Ok(false);
+    };
+    let saved_sums: HashMap<String, String> = manifest
+        .files
+        .into_iter()
+        .map(|entry| (entry.name, entry.sha256.to_ascii_lowercase()))
+        .collect();
+    let Some(sums) = phone_sums(server, serial, files, sizes)? else {
+        return Ok(false);
+    };
+    if sums.len() != files.len() {
+        return Ok(false);
+    }
+    for (apk, maybe_sum) in files.iter().zip(sums) {
+        let Some(phone_sum) = maybe_sum else {
+            return Ok(false);
+        };
+        let Some(saved_sum) = saved_sums.get(apk.file_name.as_str()) else {
+            return Ok(false);
+        };
+        if phone_sum != *saved_sum {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn move_previous_app_away(folder: &Path, stamp: &str, app_dir: &Path, package: &str) -> Result<()> {
+    let meta = match fs::symlink_metadata(app_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(safe_io_error(e.into(), MOVE_OLD_REASON)),
+    };
+    if !meta.is_dir() {
+        let older_local = format!("{APPS_DIR}/{package}");
+        return move_entry_to_older(folder, stamp, &older_local, app_dir)
+            .map_err(|err| safe_io_error(err, MOVE_OLD_REASON));
+    }
+
+    // Move app.json first so an interruption never leaves an old manifest describing new files.
+    let manifest_path = app_dir.join(APP_JSON);
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {
+            let older_local = format!("{APPS_DIR}/{package}/{APP_JSON}");
+            move_entry_to_older(folder, stamp, &older_local, &manifest_path)
+                .map_err(|err| safe_io_error(err, MOVE_OLD_REASON))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(safe_io_error(e.into(), MOVE_OLD_REASON)),
+    }
+
+    let entries = fs::read_dir(app_dir).map_err(|e| safe_io_error(e.into(), MOVE_OLD_REASON))?;
+    let mut others = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| safe_io_error(e.into(), MOVE_OLD_REASON))?;
+        others.push((entry.file_name(), entry.path()));
+    }
+    others.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in others {
+        let name_str = name
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!(MOVE_OLD_REASON))?;
+        let older_local = format!("{APPS_DIR}/{package}/{name_str}");
+        move_entry_to_older(folder, stamp, &older_local, &path)
+            .map_err(|err| safe_io_error(err, MOVE_OLD_REASON))?;
+    }
+    Ok(())
+}
+
+fn move_entry_to_older(folder: &Path, stamp: &str, older_local: &str, src: &Path) -> Result<()> {
+    let old = free_older_path(folder, stamp, older_local)?;
+    let old_parent = old.parent().context("no parent folder for older copy")?;
+    fs::create_dir_all(old_parent)?;
+    fs::rename(src, &old)?;
+    Ok(())
+}
+
+/// Drops intermediate error texts that may hold paths or package names while keeping
+/// the underlying `io::Error` (e.g. disk full or permission denied) as the source.
+fn safe_io_error(err: anyhow::Error, message: &'static str) -> anyhow::Error {
+    let io_cause = err.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .map(|io_err| match io_err.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::from(io_err.kind()),
+            })
+    });
+    match io_cause {
+        Some(io_err) => anyhow::Error::new(io_err).context(message),
+        None => anyhow::anyhow!(message),
+    }
 }
 
 fn lookup_paths(server: &Server, serial: &str, package: &str) -> crate::adb::Result<PathLookup> {
@@ -696,7 +846,7 @@ fn lookup_paths(server: &Server, serial: &str, package: &str) -> crate::adb::Res
         return Ok(PathLookup::Removed);
     }
     if out.status != 0 {
-        if stdout_empty && (stderr_lower.trim().is_empty() || stderr_lower.contains("not found")) {
+        if stdout_empty && stderr_lower.trim().is_empty() {
             return Ok(PathLookup::Removed);
         }
         return Ok(PathLookup::Refused(PATH_REFUSED.to_string()));
@@ -705,7 +855,11 @@ fn lookup_paths(server: &Server, serial: &str, package: &str) -> crate::adb::Res
         return Ok(PathLookup::Refused(PATH_REFUSED.to_string()));
     }
     if stdout_empty {
-        return Ok(PathLookup::Removed);
+        return Ok(if stderr_lower.trim().is_empty() {
+            PathLookup::Removed
+        } else {
+            PathLookup::Refused(PATH_REFUSED.to_string())
+        });
     }
     match parse_package_paths(&out.stdout) {
         Ok(parsed) => Ok(PathLookup::Found(parsed)),
@@ -1748,5 +1902,55 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = save_apps(&server, "FAKE", dir.path(), "100").unwrap_err();
         assert!(matches!(err.downcast_ref::<Error>(), Some(Error::Stopped)));
+    }
+
+    #[test]
+    fn lookup_paths_treats_pm_not_found_as_refused() {
+        let (addr, _h) = start_mock_adb(Arc::new(|cmd| {
+            if cmd == "pm path --user 0 'com.example.one'" {
+                return MockReply::Shell {
+                    stdout: Vec::new(),
+                    stderr: b"pm: not found\n".to_vec(),
+                    status: 127,
+                    send_exit: true,
+                };
+            }
+            panic!("unexpected command: {cmd}");
+        }));
+        let server = Server::new(addr).with_command_quiet_limit(Duration::from_secs(2));
+        let outcome = lookup_paths(&server, "FAKE", "com.example.one").unwrap();
+        assert!(matches!(outcome, PathLookup::Refused(reason) if reason == PATH_REFUSED));
+    }
+
+    #[test]
+    fn safe_io_error_keeps_io_cause_and_drops_paths_and_package_names() {
+        let secret_path = "/Users/alex/Moota/Apps/com.secret.bank/base.apk";
+        let secret_pkg = "com.secret.bank";
+
+        let raw = anyhow::Error::new(io::Error::from_raw_os_error(28))
+            .context(format!("could not save {secret_path}"));
+        let sanitized_raw = safe_io_error(raw, PLACE_APK_REASON);
+        let found_raw = sanitized_raw
+            .chain()
+            .find_map(|c| c.downcast_ref::<io::Error>())
+            .expect("io::Error must remain in chain");
+        assert_eq!(found_raw.raw_os_error(), Some(28));
+        let text_raw = format!("{sanitized_raw:#}");
+        assert!(text_raw.contains(PLACE_APK_REASON));
+        assert!(!text_raw.contains(secret_path));
+        assert!(!text_raw.contains(secret_pkg));
+
+        let by_kind = anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied))
+            .context(format!("could not move {secret_path}"));
+        let sanitized_kind = safe_io_error(by_kind, MOVE_OLD_REASON);
+        let found_kind = sanitized_kind
+            .chain()
+            .find_map(|c| c.downcast_ref::<io::Error>())
+            .expect("io::Error must remain in chain");
+        assert_eq!(found_kind.kind(), io::ErrorKind::PermissionDenied);
+        let text_kind = format!("{sanitized_kind:#}");
+        assert!(text_kind.contains(MOVE_OLD_REASON));
+        assert!(!text_kind.contains(secret_path));
+        assert!(!text_kind.contains(secret_pkg));
     }
 }

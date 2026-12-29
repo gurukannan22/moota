@@ -333,15 +333,7 @@ impl Meter {
             return;
         }
         self.shown = Some(Instant::now());
-        let speed = p.done_bytes as f64 / self.started.elapsed().as_secs_f64().max(0.001);
-        print!(
-            "\r{} of {}, {} of {} files checked, {}/s   ",
-            human(p.done_bytes),
-            human(p.total_bytes),
-            p.done_files,
-            p.total_files,
-            human(speed as u64)
-        );
+        print!("\r{}", format_meter(p, self.started.elapsed()));
         let _ = std::io::stdout().flush();
     }
 
@@ -350,6 +342,21 @@ impl Meter {
             println!();
         }
     }
+}
+
+fn format_meter(p: &Progress, elapsed: Duration) -> String {
+    if let Some(apps) = &p.apps {
+        return format!("Apps: {} of {}   ", apps.done, apps.total);
+    }
+    let speed = p.done_bytes as f64 / elapsed.as_secs_f64().max(0.001);
+    format!(
+        "{} of {}, {} of {} files checked, {}/s   ",
+        human(p.done_bytes),
+        human(p.total_bytes),
+        p.done_files,
+        p.total_files,
+        human(speed as u64)
+    )
 }
 
 #[cfg(test)]
@@ -466,5 +473,23 @@ mod tests {
         };
         assert!(!report_ok(&refused));
         assert!(apps_closing_line(&refused).contains("Could not list apps"));
+    }
+
+    #[test]
+    fn meter_shows_apps_count_without_file_totals() {
+        use moota_engine::apps::AppsProgress;
+
+        let p = Progress {
+            kind: Kind::Other,
+            done_files: 0,
+            total_files: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            seconds_left: None,
+            personal: None,
+            apps: Some(AppsProgress { done: 3, total: 41 }),
+        };
+        let line = format_meter(&p, Duration::from_secs(5));
+        assert_eq!(line.trim(), "Apps: 3 of 41");
     }
 }

@@ -122,18 +122,27 @@ phone refuses a whole list, that kind is reported as refused and its previous fi
 
 `apps` lists third-party apps for user 0 with `pm list packages -3 --user 0`, reads installer paths
 with `pm path --user 0`, reads optional version metadata with `dumpsys package`, checks sizes and
-SHA-256 checksums, stages files in `Unfinished/`, and moves replaced copies and `app.json` to
-`Older versions/<time>/Apps/<package>/`. Every listed app is recorded in `AppsReport.locked`
-because Android keeps private app data locked away from a computer. Package names stay inside the
-backup folder (`Apps/` and `last-report.json`); error sentences and `moota-cli` output never print
-them.
+SHA-256 checksums, and stages files in `Unfinished/`. When `dumpsys package` cannot supply a
+`versionCode`, equal file names and sizes are not enough to skip copying: `apps` also asks the
+phone for SHA-256 checksums and compares them to `app.json`, fetching again if they differ or
+cannot be read. Before placing an updated version, the previous contents of `Apps/<package>/` are
+moved away as a whole (`app.json` first, then every other entry directly inside) to
+`Older versions/<time>/Apps/<package>/` without overwriting anything already there; the new
+installer files are placed next and `app.json` last, so a folder without `app.json` is always
+treated as unfinished and fetched again. When two listed package names differ only in letter case,
+the first listed is saved and each later one fails with a plain reason without touching any file.
+Every listed app is recorded in `AppsReport.locked` because Android keeps private app data locked
+away from a computer. Package names stay inside the backup folder (`Apps/` and `last-report.json`);
+error sentences, progress updates, and `moota-cli` output never print them.
 
 Inside `backup::run`, `apps: bool` runs after the personal kinds and inside the same backup-folder
 lock, filling `Report.apps` as each app finishes so an interruption preserves earlier results.
-`BackupRecord.problems` counts a refused app list, each app not saved, and each app-list or path
-problem line. `moota-cli backup` enables apps by default, accepts `--no-apps`, and closes with the
-number of apps whose own data is not included. The desktop app command (`start_backup`) still
-passes `apps: false` until the screens are wired for app results.
+`save_apps_into` reports `AppsProgress { done, total }` once the list is known (at `done: 0`) and
+after each app; `backup::run` sends it on `Progress.apps`, and `moota-cli` prints it as
+`Apps: X of Y`. `BackupRecord.problems` counts a refused app list, each app not saved, and each
+app-list or path problem line. `moota-cli backup` enables apps by default, accepts `--no-apps`, and
+closes with the number of apps whose own data is not included. The desktop app command
+(`start_backup`) still passes `apps: false` until the screens are wired for app results.
 
 ### Restore
 

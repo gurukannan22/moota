@@ -1,6 +1,6 @@
 use fake_phone::{FakePhone, ShellFault, Value as PhoneValue};
 use moota_engine::adb;
-use moota_engine::apps::AppManifest;
+use moota_engine::apps::{AppManifest, AppsProgress};
 use moota_engine::backup::{self, BackupInfo, Phone, Report};
 use moota_engine::kinds::Kind;
 use moota_engine::personal::save::PersonalKind;
@@ -22,10 +22,13 @@ const SECRET_PKG: &str = "com.secretbank.privateapp";
 const SECOND_PKG: &str = "com.example.reader";
 const LIST_REFUSED: &str = "Android would not let Moota list the apps on this phone";
 const PATH_REFUSED: &str = "Android would not let Moota read this app's installer location.";
-const REMOVED_REASON: &str = "This app was removed from the phone before it could be saved.";
+const REMOVED_REASON: &str =
+    "Android no longer lists an installer for this app. It may have been removed from the phone.";
 const BAD_PATH_REASON: &str = "Android returned an installer path Moota could not use.";
 const CASE_COLLISION_REASON: &str =
     "Two installer files for this app have the same name or differ only in letter case.";
+const PACKAGE_CASE_COLLISION_REASON: &str =
+    "Another app has the same name apart from capital letters, so this one could not be saved.";
 const SIZE_READ_REASON: &str = "The phone could not check the size of this app's installer files.";
 const COPY_REFUSED_REASON: &str = "Android would not let Moota copy one of this app's installers.";
 const CHANGED_REASON: &str = "An installer file kept changing while it was being copied.";
@@ -1394,4 +1397,353 @@ fn cli_supports_no_apps_prints_locked_count_and_never_leaks_package_names() {
         .query_log()
         .iter()
         .all(|q| !q.starts_with(b"pm list packages")));
+}
+
+#[test]
+fn update_dropping_split_moves_whole_old_version_and_missing_manifest_refetches() {
+    // 1. Update from base + split_en + split_fr to base + split_en.
+    let phone = start_phone();
+    phone.put_app(
+        SECOND_PKG,
+        Some(1),
+        Some("1.0"),
+        &[
+            ("/data/app/r/base.apk", b"base-v1"),
+            ("/data/app/r/split_en.apk", b"en-v1"),
+            ("/data/app/r/split_fr.apk", b"fr-v1"),
+        ],
+    );
+    let dest = TempDir::new().unwrap();
+    let server = server_for(&phone);
+    let scan = backup::scan(&server, phone.serial()).unwrap();
+    let r1 = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &[],
+        true,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(r1.apps.expect("apps").apps[0].saved);
+
+    phone.put_app(
+        SECOND_PKG,
+        Some(2),
+        Some("2.0"),
+        &[
+            ("/data/app/r/base.apk", b"base-v2"),
+            ("/data/app/r/split_en.apk", b"en-v2"),
+        ],
+    );
+    let r2 = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &[],
+        true,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let a2 = &r2.apps.expect("apps").apps[0];
+    assert!(a2.saved);
+    assert!(!a2.already_saved);
+
+    let current = dest.path().join("Apps").join(SECOND_PKG);
+    let mut current_names: Vec<String> = fs::read_dir(&current)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    current_names.sort();
+    assert_eq!(current_names, vec!["app.json", "base.apk", "split_en.apk"]);
+    assert_eq!(fs::read(current.join("base.apk")).unwrap(), b"base-v2");
+    assert_eq!(fs::read(current.join("split_en.apk")).unwrap(), b"en-v2");
+
+    let older_root = dest.path().join("Older versions");
+    let stamp = fs::read_dir(&older_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old_app = stamp.join("Apps").join(SECOND_PKG);
+    let mut old_names: Vec<String> = fs::read_dir(&old_app)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    old_names.sort();
+    assert_eq!(
+        old_names,
+        vec!["app.json", "base.apk", "split_en.apk", "split_fr.apk"]
+    );
+    assert_eq!(fs::read(old_app.join("base.apk")).unwrap(), b"base-v1");
+    assert_eq!(fs::read(old_app.join("split_en.apk")).unwrap(), b"en-v1");
+    assert_eq!(fs::read(old_app.join("split_fr.apk")).unwrap(), b"fr-v1");
+    let old_manifest: AppManifest =
+        serde_json::from_slice(&fs::read(old_app.join("app.json")).unwrap()).unwrap();
+    assert_eq!(old_manifest.version_code, Some(1));
+
+    // 2. Folder holding base.apk with no app.json is fetched again and old base.apk is kept.
+    let phone2 = start_phone();
+    phone2.put_app(
+        SECOND_PKG,
+        Some(1),
+        Some("1.0"),
+        &[("/data/app/r/base.apk", b"fresh-apk")],
+    );
+    let dest2 = TempDir::new().unwrap();
+    let partial_dir = dest2.path().join("Apps").join(SECOND_PKG);
+    fs::create_dir_all(&partial_dir).unwrap();
+    fs::write(partial_dir.join("base.apk"), b"leftover-apk").unwrap();
+
+    let server2 = server_for(&phone2);
+    let scan2 = backup::scan(&server2, phone2.serial()).unwrap();
+    let r = backup::run(
+        &server2,
+        &test_phone(),
+        &scan2,
+        &[],
+        &[],
+        true,
+        dest2.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let a = &r.apps.expect("apps").apps[0];
+    assert!(a.saved);
+    assert!(!a.already_saved);
+    assert_eq!(phone2.recv_log(), vec![b"/data/app/r/base.apk".to_vec()]);
+    assert_eq!(
+        fs::read(partial_dir.join("base.apk")).unwrap(),
+        b"fresh-apk"
+    );
+    assert!(partial_dir.join("app.json").exists());
+
+    let stamp2 = fs::read_dir(dest2.path().join("Older versions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read(stamp2.join("Apps").join(SECOND_PKG).join("base.apk")).unwrap(),
+        b"leftover-apk"
+    );
+}
+
+#[test]
+fn missing_version_code_checks_checksums_before_skipping() {
+    let phone = start_phone();
+    phone.put_app(
+        SECOND_PKG,
+        Some(1),
+        Some("1.0"),
+        &[("/data/app/r/base.apk", b"bytes-1")],
+    );
+    phone.set_dumpsys_fault(
+        SECOND_PKG,
+        Some(ShellFault::Reply {
+            stdout: Vec::new(),
+            stderr: b"SecurityException: denied\n".to_vec(),
+            status: 1,
+        }),
+    );
+
+    let dest = TempDir::new().unwrap();
+    let server = server_for(&phone);
+    let scan = backup::scan(&server, phone.serial()).unwrap();
+
+    // Run 1: saves initial bytes with versionCode: None.
+    let r1 = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &[],
+        true,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let a1 = &r1.apps.expect("apps").apps[0];
+    assert!(a1.saved);
+    assert!(!a1.already_saved);
+    assert_eq!(read_manifest(dest.path(), SECOND_PKG).version_code, None);
+
+    // Run 2: same name and same size, different bytes -> must fetch again and keep old copy.
+    phone.put_app(
+        SECOND_PKG,
+        Some(1),
+        Some("1.0"),
+        &[("/data/app/r/base.apk", b"bytes-2")],
+    );
+    phone.clear_recv_log();
+    let r2 = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &[],
+        true,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let a2 = &r2.apps.expect("apps").apps[0];
+    assert!(a2.saved);
+    assert!(!a2.already_saved);
+    assert_eq!(phone.recv_log(), vec![b"/data/app/r/base.apk".to_vec()]);
+    assert_eq!(
+        fs::read(dest.path().join("Apps").join(SECOND_PKG).join("base.apk")).unwrap(),
+        b"bytes-2"
+    );
+
+    let stamp = fs::read_dir(dest.path().join("Older versions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old_app = stamp.join("Apps").join(SECOND_PKG);
+    assert_eq!(fs::read(old_app.join("base.apk")).unwrap(), b"bytes-1");
+    let old_manifest: AppManifest =
+        serde_json::from_slice(&fs::read(old_app.join("app.json")).unwrap()).unwrap();
+    assert_eq!(old_manifest.files[0].sha256, sha256_hex(b"bytes-1"));
+
+    // Run 3: nothing changed -> must fetch nothing.
+    phone.clear_recv_log();
+    let r3 = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &[],
+        true,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let a3 = &r3.apps.expect("apps").apps[0];
+    assert!(a3.saved);
+    assert!(a3.already_saved);
+    assert!(phone.recv_log().is_empty());
+}
+
+#[test]
+fn packages_differing_only_in_case_keep_first_and_mark_later_failed() {
+    let phone = start_phone();
+    phone.put_app(
+        "com.example.App",
+        Some(1),
+        Some("1.0"),
+        &[("/data/app/upper/base.apk", b"upper-bytes")],
+    );
+    phone.put_app(
+        "com.example.app",
+        Some(2),
+        Some("2.0"),
+        &[("/data/app/lower/base.apk", b"lower-bytes")],
+    );
+
+    let dest = TempDir::new().unwrap();
+    let server = server_for(&phone);
+    let scan = backup::scan(&server, phone.serial()).unwrap();
+
+    // Run 1: com.example.App is listed first and saved; com.example.app fails without touching disk.
+    let r1 = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &[],
+        true,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let apps1 = r1.apps.expect("apps report");
+    assert_eq!(apps1.locked, vec!["com.example.App", "com.example.app"]);
+    assert_eq!(apps1.apps.len(), 2);
+    assert_eq!(apps1.apps[0].package, "com.example.App");
+    assert!(apps1.apps[0].saved);
+    assert!(!apps1.apps[0].already_saved);
+    assert_eq!(apps1.apps[1].package, "com.example.app");
+    assert!(!apps1.apps[1].saved);
+    assert_eq!(
+        apps1.apps[1].reason.as_deref(),
+        Some(PACKAGE_CASE_COLLISION_REASON)
+    );
+    assert_eq!(phone.recv_log(), vec![b"/data/app/upper/base.apk".to_vec()]);
+    assert_eq!(
+        fs::read(dest.path().join("Apps/com.example.App/base.apk")).unwrap(),
+        b"upper-bytes"
+    );
+    assert!(!dest.path().join("Older versions").exists());
+    assert_eq!(read_info(dest.path()).backups[0].problems, 1);
+
+    // Run 2: first app stays already_saved and nothing is fetched.
+    phone.clear_recv_log();
+    let r2 = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &[],
+        true,
+        dest.path(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let apps2 = r2.apps.expect("apps report");
+    assert!(apps2.apps[0].saved);
+    assert!(apps2.apps[0].already_saved);
+    assert!(!apps2.apps[1].saved);
+    assert_eq!(
+        apps2.apps[1].reason.as_deref(),
+        Some(PACKAGE_CASE_COLLISION_REASON)
+    );
+    assert!(phone.recv_log().is_empty());
+    assert!(!dest.path().join("Older versions").exists());
+}
+
+#[test]
+fn three_apps_report_progress_from_zero_to_three() {
+    let phone = start_phone();
+    for name in ["com.example.one", "com.example.two", "com.example.three"] {
+        let path = format!("/data/app/{name}/base.apk");
+        phone.put_app(name, Some(1), Some("1.0"), &[(&path, name.as_bytes())]);
+    }
+    let dest = TempDir::new().unwrap();
+    let server = server_for(&phone);
+    let scan = backup::scan(&server, phone.serial()).unwrap();
+    let mut events = Vec::new();
+    let report = backup::run(
+        &server,
+        &test_phone(),
+        &scan,
+        &[],
+        &[],
+        true,
+        dest.path(),
+        &mut |progress| {
+            if let Some(apps) = &progress.apps {
+                events.push(apps.clone());
+            }
+        },
+    )
+    .unwrap();
+    assert!(report.finished);
+    assert_eq!(
+        events,
+        vec![
+            AppsProgress { done: 0, total: 3 },
+            AppsProgress { done: 1, total: 3 },
+            AppsProgress { done: 2, total: 3 },
+            AppsProgress { done: 3, total: 3 },
+        ]
+    );
 }

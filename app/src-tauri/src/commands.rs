@@ -169,6 +169,7 @@ fn is_final_tool_progress(done_bytes: u64, total_bytes: Option<u64>) -> bool {
 
 fn is_final_backup_progress(progress: &Progress) -> bool {
     progress.personal.is_none()
+        && progress.apps.is_none()
         && progress.done_bytes == progress.total_bytes
         && progress.done_files == progress.total_files
 }
@@ -420,6 +421,11 @@ fn start_backup_using<A>(
         &mut |progress| {
             if progress.personal.is_some() {
                 last_personal = Some(progress.clone());
+            } else if progress.apps.is_some() {
+                if let Some(final_personal) = last_personal.take() {
+                    emit_progress(&final_personal);
+                }
+                return;
             } else if let Some(final_personal) = last_personal.take() {
                 emit_progress(&final_personal);
             }
@@ -1237,6 +1243,7 @@ mod tests {
             total_bytes: 100,
             seconds_left: None,
             personal: None,
+            apps: None,
         };
         let done = Progress {
             done_files: 2,
@@ -1244,6 +1251,15 @@ mod tests {
         };
         assert!(!is_final_backup_progress(&partial));
         assert!(is_final_backup_progress(&done));
+        let apps = Progress {
+            done_files: 0,
+            total_files: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            apps: Some(moota_engine::apps::AppsProgress { done: 1, total: 3 }),
+            ..partial
+        };
+        assert!(!is_final_backup_progress(&apps));
     }
 
     #[test]
@@ -1838,6 +1854,7 @@ mod tests {
             total_bytes: 150,
             seconds_left: Some(4),
             personal: None,
+            apps: None,
         })
         .unwrap();
         assert_eq!(

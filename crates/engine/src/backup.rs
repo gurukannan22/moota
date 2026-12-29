@@ -1,7 +1,7 @@
 //! Lists the phone's shared storage, copies it, and checks every copy against the phone.
 
 use crate::adb::{quote, Error, Server, Sync, MAX_COMMAND, MAX_PATH};
-use crate::apps::{save_apps_into, AppsReport};
+use crate::apps::{save_apps_into, AppsProgress, AppsReport};
 use crate::folder::{is_ascii_digits, put_in_place, write_json_atomic, FolderLock, Parts};
 use crate::kinds::{kind_of, Kind};
 use crate::names::{as_text, local_path, Taken};
@@ -172,6 +172,8 @@ pub struct Progress {
     pub seconds_left: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal: Option<PersonalProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<AppsProgress>,
 }
 
 struct ProgressTracker {
@@ -216,6 +218,7 @@ impl ProgressTracker {
                 self.started.elapsed(),
             ),
             personal: None,
+            apps: None,
         }
     }
 }
@@ -645,13 +648,31 @@ pub fn run(
                     total_bytes: 0,
                     seconds_left: None,
                     personal: Some(personal_progress.clone()),
+                    apps: None,
                 });
             },
         )?;
         if apps {
             let mut apps_report = AppsReport::default();
-            let apps_result =
-                save_apps_into(server, &phone.serial, &folder, &stamp, &mut apps_report);
+            let apps_result = save_apps_into(
+                server,
+                &phone.serial,
+                &folder,
+                &stamp,
+                &mut apps_report,
+                &mut |apps_progress| {
+                    progress(&Progress {
+                        kind: chosen.first().copied().unwrap_or(Kind::Other),
+                        done_files: 0,
+                        total_files: 0,
+                        done_bytes: 0,
+                        total_bytes: 0,
+                        seconds_left: None,
+                        personal: None,
+                        apps: Some(apps_progress.clone()),
+                    });
+                },
+            );
             report.apps = Some(apps_report);
             apps_result?;
         }
@@ -1621,6 +1642,7 @@ mod tests {
             total_bytes: 100,
             seconds_left: Some(3),
             personal: None,
+            apps: None,
         };
         let pval = serde_json::to_value(&progress).unwrap();
         assert_eq!(pval["kind"], "music");
