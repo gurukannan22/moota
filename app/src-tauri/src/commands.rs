@@ -435,6 +435,8 @@ pub fn suggest_folder_with(
 
 pub fn check_folder_with(folder: &str) -> Result<Destination, AppError> {
     let path = validate_folder(folder)?;
+    // A leftover that cannot be removed must not stop the folder from opening; the next backup reports it.
+    let _ = moota_engine::whatsapp::clear_leftovers(path);
     build_destination(path)
 }
 
@@ -1153,6 +1155,65 @@ mod tests {
 
         let err = check_folder_with("relative").unwrap_err();
         assert_eq!(err.code, ErrorCode::BadInput);
+    }
+
+    #[test]
+    fn check_folder_clears_whatsapp_leftovers_and_keeps_clean_folder_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let unfinished = dir.path().join("Unfinished");
+        std::fs::create_dir(&unfinished).unwrap();
+        std::fs::write(unfinished.join("whatsapp-1.db"), b"leftover").unwrap();
+        std::fs::write(unfinished.join("whatsapp-1.db-wal"), b"wal").unwrap();
+        std::fs::create_dir(unfinished.join("whatsapp-export-2")).unwrap();
+        std::fs::write(unfinished.join("whatsapp-export-2/page.html"), b"half").unwrap();
+
+        let dest = check_folder_with(&dir.path().to_string_lossy()).unwrap();
+        assert_eq!(dest.folder, dir.path().to_string_lossy());
+        assert!(!unfinished.exists());
+
+        // A folder without leftovers keeps the exact same entries.
+        let clean = tempfile::tempdir().unwrap();
+        let clean_unfinished = clean.path().join("Unfinished");
+        std::fs::create_dir(&clean_unfinished).unwrap();
+        std::fs::write(clean_unfinished.join("keep.txt"), b"mine").unwrap();
+        let mut before: Vec<_> = std::fs::read_dir(clean.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        before.sort();
+        check_folder_with(&clean.path().to_string_lossy()).unwrap();
+        let mut after: Vec<_> = std::fs::read_dir(clean.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        after.sort();
+        assert_eq!(after, before);
+        assert_eq!(
+            std::fs::read(clean_unfinished.join("keep.txt")).unwrap(),
+            b"mine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_folder_still_opens_when_leftover_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let unfinished = dir.path().join("Unfinished");
+        std::fs::create_dir(&unfinished).unwrap();
+        std::fs::write(unfinished.join("whatsapp-1.db"), b"leftover").unwrap();
+        std::fs::set_permissions(&unfinished, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreMode(unfinished.clone());
+
+        let dest = check_folder_with(&dir.path().to_string_lossy()).unwrap();
+        assert_eq!(dest.folder, dir.path().to_string_lossy());
+        assert!(unfinished.join("whatsapp-1.db").exists());
     }
 
     #[test]

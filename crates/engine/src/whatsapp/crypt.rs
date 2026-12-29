@@ -1,3 +1,4 @@
+use crate::folder::{is_ascii_digits, FolderLock};
 use aes::Aes256;
 use aes_gcm::{
     aead::{consts::U16, generic_array::GenericArray, AeadInPlace, KeyInit},
@@ -24,6 +25,10 @@ const SAVE_WORKING_FILE_ERROR: &str =
     "Could not save the private working file. Check folder access and free space, then try again.";
 const REMOVE_WORKING_FILE_ERROR: &str =
     "Could not remove the private working file. Close other apps that use this folder and try again.";
+const CHECK_LEFTOVERS_ERROR: &str =
+    "Could not check unfinished WhatsApp files. Check folder access and try again.";
+const REMOVE_LEFTOVER_ERROR: &str =
+    "Could not remove an unfinished WhatsApp file. Close other apps that use this folder and try again.";
 const DATABASE_TOO_LARGE_ERROR: &str = "The WhatsApp database is too large to open safely.";
 
 /// A WhatsApp backup key. Its bytes are wiped when the value is dropped.
@@ -309,36 +314,158 @@ fn create_private_file(dir: &Path) -> Result<(PathBuf, File)> {
     bail!("Could not create a private working file. Check folder access and try again.")
 }
 
-pub(crate) fn clear_crash_leftovers(dir: &Path) -> Result<()> {
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        let name = item.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let metadata = fs::symlink_metadata(item.path())?;
+enum LeftoverKind {
+    File,
+    Dir,
+}
+
+fn leftover_kind(name: &std::ffi::OsStr) -> Option<LeftoverKind> {
+    let name = name.to_str()?;
+    if let Some(digits) = name.strip_prefix("whatsapp-").and_then(|s| {
+        s.strip_suffix(".db")
+            .or_else(|| s.strip_suffix(".db-journal"))
+            .or_else(|| s.strip_suffix(".db-wal"))
+            .or_else(|| s.strip_suffix(".db-shm"))
+    }) {
+        if is_ascii_digits(digits) {
+            return Some(LeftoverKind::File);
+        }
+    }
+    if let Some(digits) = name.strip_prefix("whatsapp-export-") {
+        if is_ascii_digits(digits) {
+            return Some(LeftoverKind::Dir);
+        }
+    }
+    None
+}
+
+fn has_crash_leftovers(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context(CHECK_LEFTOVERS_ERROR),
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context(CHECK_LEFTOVERS_ERROR),
+    };
+    for item in entries {
+        let item = item.context(CHECK_LEFTOVERS_ERROR)?;
+        let Some(kind) = leftover_kind(&item.file_name()) else {
+            continue;
+        };
+        let metadata = match fs::symlink_metadata(item.path()) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context(CHECK_LEFTOVERS_ERROR),
+        };
         if metadata.file_type().is_symlink() {
             continue;
         }
-        let db = name.strip_prefix("whatsapp-").and_then(|s| {
-            s.strip_suffix(".db")
-                .or_else(|| s.strip_suffix(".db-journal"))
-                .or_else(|| s.strip_suffix(".db-wal"))
-                .or_else(|| s.strip_suffix(".db-shm"))
-        });
-        if metadata.is_file()
-            && db.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        {
-            fs::remove_file(item.path())?;
-            continue;
-        }
-        if metadata.is_dir()
-            && name
-                .strip_prefix("whatsapp-export-")
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        {
-            fs::remove_dir_all(item.path())?;
+        if matches!(
+            (kind, metadata.is_file(), metadata.is_dir()),
+            (LeftoverKind::File, true, _) | (LeftoverKind::Dir, _, true)
+        ) {
+            return Ok(true);
         }
     }
+    Ok(false)
+}
+
+pub(crate) fn clear_crash_leftovers(dir: &Path) -> Result<()> {
+    clear_crash_leftovers_in(dir, false)?;
     Ok(())
+}
+
+pub(crate) fn clear_leftovers_and_empty_dir(dir: &Path) -> Result<()> {
+    clear_crash_leftovers_in(dir, true)?;
+    Ok(())
+}
+
+/// Removes unlocked WhatsApp working files and half-built export folders from
+/// `Unfinished`. Does nothing and creates nothing when none are present or when
+/// another job holds the backup-folder lock.
+pub fn clear_leftovers(folder: &Path) -> Result<bool> {
+    let unfinished = folder.join("Unfinished");
+    if !has_crash_leftovers(&unfinished)? {
+        return Ok(false);
+    }
+    let Some(_lock) =
+        FolderLock::try_take(folder).map_err(|_| anyhow::anyhow!(REMOVE_LEFTOVER_ERROR))?
+    else {
+        return Ok(false);
+    };
+    clear_crash_leftovers_in(&unfinished, true)
+}
+
+fn clear_crash_leftovers_in(dir: &Path, remove_if_empty: bool) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            bail!("{REMOVE_LEFTOVER_ERROR}");
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context(REMOVE_LEFTOVER_ERROR),
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context(REMOVE_LEFTOVER_ERROR),
+    };
+    let mut removed_any = false;
+    let mut first_error: Option<anyhow::Error> = None;
+    for item in entries {
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => {
+                first_error.get_or_insert_with(|| {
+                    anyhow::Error::new(error).context(REMOVE_LEFTOVER_ERROR)
+                });
+                break;
+            }
+        };
+        let Some(kind) = leftover_kind(&item.file_name()) else {
+            continue;
+        };
+        let path = item.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                first_error.get_or_insert_with(|| {
+                    anyhow::Error::new(error).context(REMOVE_LEFTOVER_ERROR)
+                });
+                continue;
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let result = match kind {
+            LeftoverKind::File if metadata.is_file() => fs::remove_file(&path),
+            LeftoverKind::Dir if metadata.is_dir() => fs::remove_dir_all(&path),
+            _ => continue,
+        };
+        match result {
+            Ok(()) => removed_any = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                first_error.get_or_insert_with(|| {
+                    anyhow::Error::new(error).context(REMOVE_LEFTOVER_ERROR)
+                });
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if remove_if_empty && removed_any {
+        // Only succeeds when empty, so the person's own files inside Unfinished stay.
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(removed_any)
 }
 
 fn parse_header(header: &[u8]) -> Result<[u8; 16]> {
@@ -748,5 +875,186 @@ mod decrypt_tests {
         let (path, _file) = create_private_file(dir.path()).expect("private file");
         let mode = fs::metadata(path).expect("metadata").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    fn sorted_names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .expect("list folder")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn clear_leftovers_removes_exact_entries_and_empty_unfinished_only_when_removed() {
+        let dir = tempdir().expect("temp folder");
+        let unfinished = dir.path().join("Unfinished");
+        fs::create_dir(&unfinished).expect("unfinished");
+        for name in [
+            "whatsapp-1.db",
+            "whatsapp-1.db-wal",
+            "whatsapp-1.db-shm",
+            "whatsapp-1.db-journal",
+        ] {
+            fs::write(unfinished.join(name), b"leftover").expect("leftover file");
+        }
+        fs::create_dir(unfinished.join("whatsapp-export-2")).expect("leftover dir");
+        fs::write(
+            unfinished.join("whatsapp-export-2/index.html"),
+            b"half export",
+        )
+        .expect("leftover page");
+
+        assert!(clear_leftovers(dir.path()).expect("clear leftovers"));
+        assert!(!unfinished.exists());
+
+        // Keeps Unfinished when another file remains inside it.
+        fs::create_dir(&unfinished).expect("unfinished");
+        fs::write(unfinished.join("whatsapp-3.db"), b"leftover").expect("leftover");
+        fs::write(unfinished.join("keep.txt"), b"mine").expect("user file");
+        assert!(clear_leftovers(dir.path()).expect("clear leftovers"));
+        assert!(!unfinished.join("whatsapp-3.db").exists());
+        assert_eq!(
+            fs::read(unfinished.join("keep.txt")).expect("read"),
+            b"mine"
+        );
+
+        // An empty Unfinished with nothing removed stays untouched and creates no lock.
+        let empty = tempdir().expect("empty temp folder");
+        fs::create_dir(empty.path().join("Unfinished")).expect("empty unfinished");
+        let before = sorted_names(empty.path());
+        assert!(!clear_leftovers(empty.path()).expect("clear empty"));
+        assert_eq!(sorted_names(empty.path()), before);
+        assert!(empty.path().join("Unfinished").is_dir());
+    }
+
+    #[test]
+    fn clear_leftovers_keeps_similar_names_wrong_types_and_symlinks() {
+        let dir = tempdir().expect("temp folder");
+        let unfinished = dir.path().join("Unfinished");
+        fs::create_dir(&unfinished).expect("unfinished");
+        for name in [
+            "whatsapp-x.db",
+            "whatsapp-.db",
+            "whatsapp-1.db.bak",
+            "whatsapp-export-",
+            "whatsapp-export-2x",
+            "notes.txt",
+        ] {
+            fs::write(unfinished.join(name), b"keep").expect("similar file");
+        }
+        fs::create_dir(unfinished.join("whatsapp-8.db")).expect("dir named like db");
+        fs::write(unfinished.join("whatsapp-export-9"), b"file").expect("file named like export");
+        #[cfg(unix)]
+        {
+            let target_file = dir.path().join("target.db");
+            let target_dir = dir.path().join("target-dir");
+            fs::write(&target_file, b"keep-target").expect("target file");
+            fs::create_dir(&target_dir).expect("target dir");
+            std::os::unix::fs::symlink(&target_file, unfinished.join("whatsapp-5.db"))
+                .expect("file symlink");
+            std::os::unix::fs::symlink(&target_dir, unfinished.join("whatsapp-export-6"))
+                .expect("dir symlink");
+        }
+        let root_before = sorted_names(dir.path());
+        let unfinished_before = sorted_names(&unfinished);
+
+        assert!(!clear_leftovers(dir.path()).expect("clear without leftovers"));
+        assert_eq!(sorted_names(dir.path()), root_before);
+        assert_eq!(sorted_names(&unfinished), unfinished_before);
+        assert!(!dir.path().join("in-use.lock").exists());
+    }
+
+    #[test]
+    fn clear_leftovers_leaves_every_byte_and_returns_false_when_locked() {
+        let dir = tempdir().expect("temp folder");
+        let unfinished = dir.path().join("Unfinished");
+        fs::create_dir(&unfinished).expect("unfinished");
+        fs::write(unfinished.join("whatsapp-1.db"), b"db-bytes").expect("db");
+        fs::write(unfinished.join("whatsapp-1.db-wal"), b"wal-bytes").expect("wal");
+        fs::create_dir(unfinished.join("whatsapp-export-2")).expect("export dir");
+        fs::write(
+            unfinished.join("whatsapp-export-2/page.html"),
+            b"page-bytes",
+        )
+        .expect("page");
+
+        let _lock = FolderLock::take(dir.path()).expect("hold lock");
+        assert!(!clear_leftovers(dir.path()).expect("locked returns false"));
+        assert_eq!(
+            fs::read(unfinished.join("whatsapp-1.db")).expect("db"),
+            b"db-bytes"
+        );
+        assert_eq!(
+            fs::read(unfinished.join("whatsapp-1.db-wal")).expect("wal"),
+            b"wal-bytes"
+        );
+        assert_eq!(
+            fs::read(unfinished.join("whatsapp-export-2/page.html")).expect("page"),
+            b"page-bytes"
+        );
+    }
+
+    #[test]
+    fn clear_leftovers_creates_nothing_when_folder_or_unfinished_is_absent() {
+        let dir = tempdir().expect("temp folder");
+        let missing = dir.path().join("does-not-exist");
+        assert!(!clear_leftovers(&missing).expect("missing folder"));
+        assert!(!missing.exists());
+
+        fs::write(dir.path().join("moota.json"), b"{}").expect("moota json");
+        let before = sorted_names(dir.path());
+        assert!(!clear_leftovers(dir.path()).expect("no unfinished"));
+        assert_eq!(sorted_names(dir.path()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_leftovers_reports_plain_error_when_removal_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let dir = tempdir().expect("temp folder");
+        let unfinished = dir.path().join("Unfinished");
+        fs::create_dir(&unfinished).expect("unfinished");
+        fs::write(unfinished.join("whatsapp-1.db"), b"locked").expect("leftover");
+        fs::set_permissions(&unfinished, fs::Permissions::from_mode(0o555))
+            .expect("make unfinished read-only");
+        let _restore = RestoreMode(unfinished.clone());
+
+        let error = clear_leftovers(dir.path()).expect_err("read-only dir refuses removal");
+        assert_eq!(error.to_string(), REMOVE_LEFTOVER_ERROR);
+        assert!(!format!("{error:#}").contains("whatsapp-1.db"));
+        assert!(unfinished.join("whatsapp-1.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_unfinished_is_never_followed() {
+        let dir = tempdir().expect("temp folder");
+        let target = dir.path().join("other");
+        fs::create_dir(&target).expect("target");
+        fs::write(target.join("whatsapp-1.db"), b"keep").expect("target file");
+        let unfinished = dir.path().join("Unfinished");
+        std::os::unix::fs::symlink(&target, &unfinished).expect("symlink unfinished");
+
+        assert!(!clear_leftovers(dir.path()).expect("skip symlink unfinished"));
+        assert!(!dir.path().join("in-use.lock").exists());
+        assert_eq!(
+            fs::read(target.join("whatsapp-1.db")).expect("read"),
+            b"keep"
+        );
+
+        let error = clear_leftovers_and_empty_dir(&unfinished).expect_err("refuse symlink");
+        assert_eq!(error.to_string(), REMOVE_LEFTOVER_ERROR);
+        assert_eq!(
+            fs::read(target.join("whatsapp-1.db")).expect("read"),
+            b"keep"
+        );
     }
 }

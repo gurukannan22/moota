@@ -132,11 +132,23 @@ phone refuses a whole list, that kind is reported as refused and its previous fi
 
 The user's 64-digit key opens `msgstore.db.crypt15`. Keep the key in memory only; never write it
 into export pages. The decrypted database is temporary, read read-only with SQLite temporary data
-kept in memory, and removed after the export (failing the export if removal fails). Messages stream
+kept in memory, and removed after the export (failing the export if removal fails). If a crash
+leaves an unlocked `whatsapp-N.db` (or its `-wal`, `-shm`, or `-journal` files) or a
+`whatsapp-export-N` folder inside `Unfinished/`, Moota removes those exact regular entries (and
+removes `Unfinished/` only when it becomes empty after removing something) while holding the folder
+lock at the start of the next export, at the start of a backup (failing if removal fails), and when
+opening a folder (leaving the folder untouched if another job holds the lock or if nothing matches,
+and ignoring errors on open because the next backup reports them). Messages stream
 into numbered HTML pages per chat without holding a second copy of message bodies in memory,
-escaping every value from the database. Media is linked only when the backup catalog points to an
-existing file of the expected size under `Files/`; GIFs are rendered as videos when their type
-does not say otherwise, and WhatsApp Business and personal media are kept apart. PDF is made by
+escaping every value from the database. When `<folder>/Personal/contacts.jsonl` is present, Moota
+reads it line by line (read-only, rejecting symlinks and non-regular files) to show `Name (+digits)`
+for chat titles without a subject and for message senders when the address is an exact full
+international `s.whatsapp.net` number (never groups, `lid`, broadcast, status, partial numbers,
+numbers without `+`, or numbers shared by different contacts); if the file cannot be read or holds
+an invalid line, the export succeeds with phone numbers only and adds one note. Media is linked only
+when the backup catalog points to an existing file of the expected size under `Files/`; GIFs are
+rendered as videos when their type does not say otherwise, and WhatsApp Business and personal media
+are kept apart. PDF is made by
 printing that page. WhatsApp changes its format, so an unknown table or column must give a clear
 message, not wrong or missing messages. Newer `msgstore-increment*` files beside the backup are
 noted for the user, but Moota cannot read them yet. The format reference is the MIT-licensed

@@ -568,6 +568,7 @@ pub fn run(
     // On Windows this also lifts the 260-character limit on paths.
     let folder = fs::canonicalize(folder)?;
     let _lock = FolderLock::take(&folder)?;
+    crate::whatsapp::clear_leftovers_and_empty_dir(&folder.join("Unfinished"))?;
 
     let mut info = match read_info(&folder)? {
         Some(mut existing) => {
@@ -2442,5 +2443,151 @@ mod listing_command_tests {
         let report = back_up_fake(&phone, folder.path());
         assert_eq!(report.copied, 2);
         assert_catalog_points_to_checked_bytes(folder.path());
+    }
+
+    #[test]
+    fn backup_run_clears_whatsapp_leftovers_and_keeps_unrelated_entries() {
+        let phone = fake_phone::FakePhone::start();
+        phone.put(b"/storage/emulated/0/a.jpg", b"photo", 1_700_000_001);
+        let folder = tempfile::tempdir().unwrap();
+        let unfinished = folder.path().join("Unfinished");
+        fs::create_dir(&unfinished).unwrap();
+        for name in [
+            "whatsapp-1.db",
+            "whatsapp-1.db-wal",
+            "whatsapp-1.db-shm",
+            "whatsapp-1.db-journal",
+        ] {
+            fs::write(unfinished.join(name), b"leftover").unwrap();
+        }
+        fs::create_dir(unfinished.join("whatsapp-export-2")).unwrap();
+        fs::write(unfinished.join("whatsapp-export-2/index.html"), b"half").unwrap();
+        fs::write(unfinished.join("whatsapp-notes.db"), b"keep").unwrap();
+        fs::write(unfinished.join("whatsapp-export-2x"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            let target = folder.path().join("keep-target");
+            fs::write(&target, b"target").unwrap();
+            std::os::unix::fs::symlink(&target, unfinished.join("whatsapp-5.db")).unwrap();
+        }
+
+        let report = back_up_fake(&phone, folder.path());
+        assert!(report.finished);
+        assert_eq!(report.copied, 1);
+        for name in [
+            "whatsapp-1.db",
+            "whatsapp-1.db-wal",
+            "whatsapp-1.db-shm",
+            "whatsapp-1.db-journal",
+            "whatsapp-export-2",
+        ] {
+            assert!(!unfinished.join(name).exists(), "{name} should be removed");
+        }
+        assert_eq!(
+            fs::read(unfinished.join("whatsapp-notes.db")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            fs::read(unfinished.join("whatsapp-export-2x")).unwrap(),
+            b"keep"
+        );
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(unfinished.join("whatsapp-5.db")).is_ok());
+            assert_eq!(
+                fs::read(folder.path().join("keep-target")).unwrap(),
+                b"target"
+            );
+        }
+        assert_eq!(
+            fs::read(folder.path().join("Files/Internal storage/a.jpg")).unwrap(),
+            b"photo"
+        );
+    }
+
+    #[test]
+    fn backup_run_works_normally_without_leftovers() {
+        let phone = fake_phone::FakePhone::start();
+        phone.put(b"/storage/emulated/0/a.jpg", b"photo", 1_700_000_001);
+        let folder = tempfile::tempdir().unwrap();
+        let report = back_up_fake(&phone, folder.path());
+        assert!(report.finished);
+        assert_eq!(report.copied, 1);
+        assert!(!folder.path().join("Unfinished").exists());
+        assert_eq!(
+            fs::read(folder.path().join("Files/Internal storage/a.jpg")).unwrap(),
+            b"photo"
+        );
+    }
+
+    #[test]
+    fn backup_run_removes_unfinished_when_only_whatsapp_leftovers_existed() {
+        let phone = fake_phone::FakePhone::start();
+        let folder = tempfile::tempdir().unwrap();
+        let unfinished = folder.path().join("Unfinished");
+        fs::create_dir(&unfinished).unwrap();
+        fs::write(unfinished.join("whatsapp-1.db"), b"leftover").unwrap();
+        fs::create_dir(unfinished.join("whatsapp-export-1")).unwrap();
+
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let current = scan(&server, &dev.serial).unwrap();
+        let report = run(
+            &server,
+            &dev,
+            &current,
+            &[],
+            &[PersonalKind::Contacts],
+            folder.path(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(report.finished);
+        assert!(!unfinished.exists());
+    }
+
+    #[test]
+    fn backup_run_fails_when_whatsapp_leftover_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let phone = fake_phone::FakePhone::start();
+        phone.put(b"/storage/emulated/0/a.jpg", b"photo", 1_700_000_001);
+        let folder = tempfile::tempdir().unwrap();
+        let unfinished = folder.path().join("Unfinished");
+        fs::create_dir(&unfinished).unwrap();
+        fs::write(unfinished.join("whatsapp-1.db"), b"leftover").unwrap();
+        fs::set_permissions(&unfinished, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreMode(unfinished.clone());
+
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let current = scan(&server, &dev.serial).unwrap();
+        let error = run(
+            &server,
+            &dev,
+            &current,
+            &Kind::ALL,
+            &[],
+            folder.path(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Could not remove an unfinished WhatsApp file."));
+        assert!(!format!("{error:#}").contains("whatsapp-1.db"));
+        assert!(!folder.path().join(INFO_FILE).exists());
+        assert!(!folder.path().join("Files").exists());
     }
 }

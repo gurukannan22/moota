@@ -14,11 +14,22 @@ pub(crate) struct FolderLock(File);
 
 impl FolderLock {
     pub(crate) fn take(folder: &Path) -> Result<Self> {
-        let file = File::create(folder.join("in-use.lock"))
+        Self::try_take(folder)?
+            .with_context(|| format!("another backup is already writing to {}", folder.display()))
+    }
+
+    pub(crate) fn try_take(folder: &Path) -> Result<Option<Self>> {
+        // Avoid File::create so an existing lock file held by another job is not truncated.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(folder.join("in-use.lock"))
             .with_context(|| format!("could not lock {}", folder.display()))?;
         match fs4::fs_std::FileExt::try_lock_exclusive(&file) {
-            Ok(true) => Ok(FolderLock(file)),
-            Ok(false) => bail!("another backup is already writing to {}", folder.display()),
+            Ok(true) => Ok(Some(FolderLock(file))),
+            Ok(false) => Ok(None),
             Err(e) => Err(e).with_context(|| format!("could not lock {}", folder.display())),
         }
     }

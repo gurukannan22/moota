@@ -1,6 +1,7 @@
 use super::{
     chats::{self, Message, MessageType},
     crypt::{self, Key},
+    names::{self, ContactNames},
 };
 use crate::{backup, folder::FolderLock};
 use anyhow::{bail, Context, Result};
@@ -63,9 +64,10 @@ pub fn export(
     )?;
     crypt::clear_crash_leftovers(&unfinished)?;
     check_stop(&stopped)?;
+    let loaded_names = names::load(folder, &stopped)?;
     let plain = crypt::decrypt(folder, encrypted_file, key, &stopped)?;
     let db = chats::open(&plain.path)?;
-    let inspection = chats::inspect_data(&db).map_err(|error| {
+    let inspection = chats::inspect_data(&db, &loaded_names.names).map_err(|error| {
         if error.to_string() == "This version of WhatsApp is not supported yet." {
             error
         } else {
@@ -83,6 +85,9 @@ pub fn export(
     let mut base_notes = inspection.notes;
     if has_increments {
         base_notes.push(INCREMENT_NOTE.into());
+    }
+    if let Some(note) = loaded_names.note {
+        base_notes.push(note.into());
     }
     let exports = folder.join("Exports");
     ensure_plain_directory(
@@ -111,6 +116,7 @@ pub fn export(
     let result = build(
         &db,
         &inspection.chats,
+        &loaded_names.names,
         &base_notes,
         inspection.message_count,
         &work,
@@ -161,6 +167,7 @@ pub fn export(
 fn build(
     db: &rusqlite::Connection,
     chats: &[chats::Chat],
+    names: &ContactNames,
     base_notes: &[String],
     expected: u64,
     work: &Path,
@@ -172,6 +179,7 @@ fn build(
     let result = build_inner(
         db,
         chats,
+        names,
         base_notes,
         expected,
         work,
@@ -198,6 +206,7 @@ fn map_export_error(error: anyhow::Error) -> anyhow::Error {
 fn build_inner(
     db: &rusqlite::Connection,
     chats: &[chats::Chat],
+    names: &ContactNames,
     base_notes: &[String],
     expected: u64,
     work: &Path,
@@ -228,7 +237,7 @@ fn build_inner(
         let mut page = 1usize;
         let mut count = 0usize;
         let mut out = page_writer(work, &base, page, page_count, &title)?;
-        chats::stream(db, chat.id, |m| {
+        chats::stream(db, chat.id, names, |m| {
             check_stop(stop)?;
             if count == 2000 {
                 writeln!(
@@ -288,7 +297,7 @@ fn build_inner(
         let mut page = 1;
         let mut count = 0;
         let mut out = page_writer(work, "chat-orphans", page, page_count, title)?;
-        chats::stream_orphans(db, |m| {
+        chats::stream_orphans(db, names, |m| {
             check_stop(stop)?;
             if count == 2000 {
                 writeln!(
@@ -980,6 +989,7 @@ mod tests {
         let result = build(
             &db,
             &[],
+            &ContactNames::empty(),
             &[note],
             1,
             &work,
@@ -2027,6 +2037,206 @@ mod tests {
         )
         .expect_err("catalog cannot be read");
         assert!(!d.path().join("Exports/WhatsApp late-failure").exists());
+        assert_unfinished_empty(d.path());
+    }
+
+    fn write_contacts(folder: &Path, contacts: &[crate::personal::contacts::Contact]) -> PathBuf {
+        let personal = folder.join("Personal");
+        fs::create_dir_all(&personal).expect("personal dir");
+        let path = personal.join("contacts.jsonl");
+        let mut content = String::new();
+        for contact in contacts {
+            content.push_str(&serde_json::to_string(contact).expect("contact json"));
+            content.push('\n');
+        }
+        fs::write(&path, content.as_bytes()).expect("write contacts");
+        path
+    }
+
+    fn contact(
+        id: i64,
+        name: Option<&str>,
+        numbers: &[&str],
+    ) -> crate::personal::contacts::Contact {
+        use crate::personal::contacts::{Contact, Detail, PhoneKind};
+        Contact {
+            id,
+            display_name: name.map(str::to_string),
+            starred: false,
+            photo: None,
+            details: numbers
+                .iter()
+                .map(|number| Detail::Phone {
+                    number: (*number).to_string(),
+                    phone_kind: PhoneKind::Mobile,
+                    label: None,
+                    primary: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn public_export_shows_contact_names_strictly_and_escapes_everywhere() {
+        let d = tempdir().expect("temp");
+        let sql = sql_with(concat!(
+            " INSERT INTO jid VALUES(2,'910001112222','s.whatsapp.net','910001112222@s.whatsapp.net');",
+            " INSERT INTO jid VALUES(3,'910003334444','s.whatsapp.net','910003334444@s.whatsapp.net');",
+            " INSERT INTO jid VALUES(4,'440001112222','s.whatsapp.net','440001112222@s.whatsapp.net');",
+            " INSERT INTO jid VALUES(5,'910005556666','s.whatsapp.net','910005556666@s.whatsapp.net');",
+            " INSERT INTO jid VALUES(6,'910007778888','s.whatsapp.net','910007778888@s.whatsapp.net');",
+            " INSERT INTO jid VALUES(7,'910001112222','g.us','910001112222@g.us');",
+            " INSERT INTO jid VALUES(8,NULL,NULL,'910009990000@s.whatsapp.net');",
+            " INSERT INTO chat VALUES(2,2,NULL);",
+            " INSERT INTO chat VALUES(3,3,NULL);",
+            " INSERT INTO chat VALUES(4,4,NULL);",
+            " INSERT INTO chat VALUES(5,5,NULL);",
+            " INSERT INTO chat VALUES(6,6,NULL);",
+            " INSERT INTO chat VALUES(7,7,NULL);",
+            " INSERT INTO chat VALUES(8,8,NULL);",
+            " INSERT INTO message VALUES(1,1,0,0,2,1,0,'group msg');",
+            " INSERT INTO message VALUES(2,1,0,0,7,2,0,'group jid msg');",
+            " INSERT INTO message VALUES(3,2,0,0,NULL,3,0,'direct fallback');",
+            " INSERT INTO message VALUES(4,8,0,0,8,4,0,'raw jid msg');",
+        ));
+        let (file, key) = encrypted(d.path(), &sql);
+        let contacts_path = write_contacts(
+            d.path(),
+            &[
+                contact(1, Some("<b>\"x\"&'y'</b>"), &["+91 000 111 2222"]),
+                contact(2, Some("Twice"), &["+91 000 333 4444", "+91-000-333-4444"]),
+                contact(3, Some("Local Only"), &["910005556666"]),
+                contact(4, Some("Shared"), &["+910007778888"]),
+                contact(5, Some("Shared"), &["+91 000 777 8888"]),
+                contact(6, Some("Raw Match"), &["+910009990000"]),
+            ],
+        );
+        let before = fs::read(&contacts_path).expect("contacts before");
+        let result = run_export(d.path(), &file, &key, "contacts");
+        assert_eq!(fs::read(&contacts_path).expect("contacts after"), before);
+        assert!(!result
+            .notes
+            .iter()
+            .any(|note| note == names::CONTACTS_UNREADABLE_NOTE));
+
+        let escaped = "&lt;b&gt;&quot;x&quot;&amp;&#39;y&#39;&lt;/b&gt; (+910001112222)";
+        let index = fs::read_to_string(result.folder.join("index.html")).expect("index");
+        assert!(index.contains("href=\"chat-2-1.html\""));
+        assert!(index.contains(escaped));
+        assert!(!index.contains("<b>\"x\"&'y'</b>"));
+        assert!(index.contains("Twice (+910003334444)"));
+        assert!(index.contains("440001112222@s.whatsapp.net"));
+        assert!(index.contains("910005556666@s.whatsapp.net"));
+        assert!(index.contains("910007778888@s.whatsapp.net"));
+        assert!(index.contains("910001112222@g.us"));
+        assert!(index.contains("Invented chat"));
+        assert!(index.contains("Raw Match (+910009990000)"));
+
+        let group = fs::read_to_string(result.folder.join("chat-1-1.html")).expect("group page");
+        assert!(group.contains("Invented chat"));
+        assert!(group.contains(escaped));
+        assert!(!group.contains("<b>\"x\"&'y'</b>"));
+        assert!(group.contains("910001112222@g.us"));
+
+        let direct = fs::read_to_string(result.folder.join("chat-2-1.html")).expect("direct page");
+        assert!(direct.contains(&format!("<title>{escaped}</title>")));
+        assert!(direct.contains(&format!("<h1 dir=\"auto\">{escaped}</h1>")));
+        assert!(direct.contains(&format!("<p dir=\"auto\">{escaped}</p>")));
+        assert!(!direct.contains("<b>\"x\"&'y'</b>"));
+
+        let raw_chat = fs::read_to_string(result.folder.join("chat-8-1.html")).expect("raw page");
+        assert_eq!(raw_chat.matches("Raw Match (+910009990000)").count(), 3);
+    }
+
+    #[test]
+    fn public_export_without_contacts_adds_no_note() {
+        let d = tempdir().expect("temp");
+        let (file, key) = fixture(d.path(), 1);
+        let result = run_export(d.path(), &file, &key, "no-contacts");
+        assert!(!result
+            .notes
+            .iter()
+            .any(|note| note == names::CONTACTS_UNREADABLE_NOTE));
+        let index = fs::read_to_string(result.folder.join("index.html")).expect("index");
+        assert!(!index.contains(names::CONTACTS_UNREADABLE_NOTE));
+    }
+
+    #[test]
+    fn public_export_handles_broken_and_nonregular_contacts_with_one_note() {
+        let sql = sql_with(concat!(
+            " INSERT INTO jid VALUES(2,'910001112222','s.whatsapp.net','910001112222@s.whatsapp.net');",
+            " INSERT INTO chat VALUES(2,2,NULL);",
+            " INSERT INTO message VALUES(1,2,0,0,2,1,0,'hello');",
+        ));
+        let assert_fallback = |folder: &Path, file: &Path, key: &str, stamp: &str| {
+            let result = run_export(folder, file, key, stamp);
+            assert_eq!(
+                result
+                    .notes
+                    .iter()
+                    .filter(|note| note.as_str() == names::CONTACTS_UNREADABLE_NOTE)
+                    .count(),
+                1
+            );
+            let index = fs::read_to_string(result.folder.join("index.html")).expect("index");
+            assert_eq!(index.matches(names::CONTACTS_UNREADABLE_NOTE).count(), 1);
+            assert!(index.contains("910001112222@s.whatsapp.net"));
+            assert!(!index.contains("Private Contact"));
+            let page = fs::read_to_string(result.folder.join("chat-2-1.html")).expect("page");
+            assert!(page.contains("910001112222@s.whatsapp.net"));
+            assert!(!page.contains("Private Contact"));
+        };
+
+        let broken = tempdir().expect("broken");
+        let (file, key) = encrypted(broken.path(), &sql);
+        fs::create_dir_all(broken.path().join("Personal")).expect("personal dir");
+        let valid_line =
+            serde_json::to_string(&contact(1, Some("Private Contact"), &["+910001112222"]))
+                .expect("contact json");
+        let path = broken.path().join("Personal/contacts.jsonl");
+        let bytes = format!("{valid_line}\nnot valid json\n");
+        fs::write(&path, bytes.as_bytes()).expect("write broken contacts");
+        assert_fallback(broken.path(), &file, &key, "broken");
+        assert_eq!(fs::read(&path).expect("contacts after"), bytes.as_bytes());
+
+        let folder_case = tempdir().expect("folder case");
+        let (file, key) = encrypted(folder_case.path(), &sql);
+        fs::create_dir_all(folder_case.path().join("Personal/contacts.jsonl")).expect("mkdir");
+        assert_fallback(folder_case.path(), &file, &key, "dir");
+
+        #[cfg(unix)]
+        {
+            let link_case = tempdir().expect("link case");
+            let (file, key) = encrypted(link_case.path(), &sql);
+            let personal = link_case.path().join("Personal");
+            fs::create_dir_all(&personal).expect("personal dir");
+            let target = link_case.path().join("outside-contacts.jsonl");
+            fs::write(&target, format!("{valid_line}\n")).expect("target");
+            std::os::unix::fs::symlink(&target, personal.join("contacts.jsonl")).expect("link");
+            assert_fallback(link_case.path(), &file, &key, "symlink");
+        }
+    }
+
+    #[test]
+    fn public_export_stop_while_reading_contacts_leaves_no_export() {
+        let d = tempdir().expect("temp");
+        let (file, key_text) = fixture(d.path(), 1);
+        write_contacts(d.path(), &[contact(1, Some("One"), &["+910001112222"])]);
+        let key = Key::parse(&key_text).expect("key");
+        let error = export(
+            d.path(),
+            &file,
+            &key,
+            "stop-contacts",
+            Arc::new(AtomicBool::new(true)),
+            |_| {},
+        )
+        .expect_err("stop leaves no export");
+        assert!(matches!(
+            error.downcast_ref::<crate::adb::Error>(),
+            Some(crate::adb::Error::Stopped)
+        ));
+        assert!(!d.path().join("Exports/WhatsApp stop-contacts").exists());
         assert_unfinished_empty(d.path());
     }
 }
