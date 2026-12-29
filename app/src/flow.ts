@@ -6,6 +6,7 @@ import {
   type BackupReport,
   type Destination,
   type Kind,
+  type PersonalKind,
   type PhoneInfo,
   type PhoneStatus,
   type Progress,
@@ -42,6 +43,7 @@ export type FlowState =
       scan: ScanResult;
       destination: Destination;
       selected: Kind[];
+      selectedPersonal: PersonalKind[];
       error: AppError | null;
     }
   | {
@@ -49,6 +51,7 @@ export type FlowState =
       phone: PhoneInfo;
       folder: string;
       kinds: Kind[];
+      personal: PersonalKind[];
       progress: Progress | null;
       pausing: boolean;
     }
@@ -57,6 +60,7 @@ export type FlowState =
       phone: PhoneInfo;
       folder: string;
       kinds: Kind[];
+      personal: PersonalKind[];
       progress: Progress | null;
     }
   | {
@@ -64,6 +68,7 @@ export type FlowState =
       phone: PhoneInfo;
       folder: string;
       kinds: Kind[];
+      personal: PersonalKind[];
       progress: Progress | null;
       status: PhoneStatus | null;
     }
@@ -77,6 +82,7 @@ export type FlowState =
       phone: PhoneInfo;
       folder: string;
       kinds: Kind[];
+      personal: PersonalKind[];
       error: AppError;
     };
 
@@ -91,6 +97,7 @@ export type FlowAction =
   | { type: "scanSucceeded"; scan: ScanResult; destination: Destination }
   | { type: "scanFailed"; error: AppError | null }
   | { type: "toggleKind"; kind: Kind }
+  | { type: "togglePersonalKind"; kind: PersonalKind }
   | { type: "destinationChanged"; destination: Destination }
   | { type: "readyError"; error: AppError }
   | {
@@ -98,6 +105,7 @@ export type FlowAction =
       phone: PhoneInfo;
       folder: string;
       kinds: Kind[];
+      personal: PersonalKind[];
       progress: Progress | null;
     }
   | { type: "progress"; progress: Progress }
@@ -180,6 +188,7 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
         selected: action.scan.kinds
           .filter((item) => item.files > 0)
           .map((item) => item.kind),
+        selectedPersonal: ["messages", "contacts", "calls", "calendar"],
         error: null,
       };
     case "scanFailed":
@@ -202,6 +211,14 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
         ? state.selected.filter((k) => k !== action.kind)
         : [...state.selected, action.kind];
       return { ...state, selected, error: null };
+    }
+    case "togglePersonalKind": {
+      if (state.step !== "ready") return state;
+      const current = state.selectedPersonal;
+      const selectedPersonal = current.includes(action.kind)
+        ? current.filter((kind) => kind !== action.kind)
+        : [...current, action.kind];
+      return { ...state, selectedPersonal, error: null };
     }
     case "destinationChanged":
       if (state.step !== "ready") {
@@ -227,6 +244,7 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
         phone: action.phone,
         folder: action.folder,
         kinds: action.kinds,
+        personal: action.personal,
         progress: action.progress,
         pausing: false,
       };
@@ -259,6 +277,7 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
         phone: state.phone,
         folder: state.folder,
         kinds: state.kinds,
+        personal: state.personal,
         progress: state.progress,
       };
     case "backupUnplugged":
@@ -270,6 +289,7 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
         phone: state.phone,
         folder: state.folder,
         kinds: state.kinds,
+        personal: state.personal,
         progress: state.progress,
         status: null,
       };
@@ -282,6 +302,7 @@ export function reduceFlow(state: FlowState, action: FlowAction): FlowState {
         phone: state.phone,
         folder: state.folder,
         kinds: state.kinds,
+        personal: state.personal,
         error: action.error,
       };
     case "startOver":
@@ -313,6 +334,7 @@ export interface BackupFlow {
   downloadTool: () => void;
   stopDownload: () => void;
   toggleKind: (kind: Kind) => void;
+  togglePersonalKind: (kind: PersonalKind) => void;
   chooseFolder: () => void;
   startBackup: () => void;
   pause: () => void;
@@ -448,17 +470,18 @@ export function useBackupFlow(api: Api): BackupFlow {
       phone: PhoneInfo,
       folder: string,
       kinds: Kind[],
+      personal: PersonalKind[],
       progress: Progress | null,
     ) => {
       if (inFlightRef.current !== null) {
         return;
       }
-      if (kinds.length === 0) {
+      if (kinds.length === 0 && personal.length === 0) {
         dispatch({
           type: "readyError",
           error: {
             code: "badInput",
-            message: "Choose at least one kind of file to back up.",
+            message: "Choose at least one kind to back up.",
           },
         });
         return;
@@ -467,9 +490,9 @@ export function useBackupFlow(api: Api): BackupFlow {
       const token = ++opTokenRef.current;
       pauseRequestedRef.current = false;
       pauseSentRef.current = false;
-      dispatch({ type: "backupStarted", phone, folder, kinds, progress });
+      dispatch({ type: "backupStarted", phone, folder, kinds, personal, progress });
       void api
-        .startBackup(phone.serial, folder, kinds)
+        .startBackup(phone.serial, folder, { kinds, personal })
         .then((report) => {
           if (!mountedRef.current || opTokenRef.current !== token) {
             return;
@@ -576,6 +599,7 @@ export function useBackupFlow(api: Api): BackupFlow {
                 current.phone,
                 current.folder,
                 current.kinds,
+                current.personal,
                 current.progress,
               );
               return;
@@ -686,6 +710,10 @@ export function useBackupFlow(api: Api): BackupFlow {
     dispatch({ type: "toggleKind", kind });
   }, []);
 
+  const togglePersonalKind = useCallback((kind: PersonalKind) => {
+    dispatch({ type: "togglePersonalKind", kind });
+  }, []);
+
   const chooseFolder = useCallback(() => {
     const current = stateRef.current;
     if (current.step !== "ready") {
@@ -734,6 +762,7 @@ export function useBackupFlow(api: Api): BackupFlow {
       current.phone,
       current.destination.folder,
       current.selected,
+      current.selectedPersonal,
       null,
     );
   }, [beginBackup]);
@@ -762,7 +791,7 @@ export function useBackupFlow(api: Api): BackupFlow {
     if (current.step !== "paused") {
       return;
     }
-    beginBackup(current.phone, current.folder, current.kinds, current.progress);
+    beginBackup(current.phone, current.folder, current.kinds, current.personal, current.progress);
   }, [beginBackup]);
 
   const tryAgain = useCallback(() => {
@@ -783,7 +812,7 @@ export function useBackupFlow(api: Api): BackupFlow {
         setPollTrigger((prev) => ({ id: prev.id + 1, immediate: true }));
       }
     } else if (current.step === "problem") {
-      beginBackup(current.phone, current.folder, current.kinds, null);
+      beginBackup(current.phone, current.folder, current.kinds, current.personal, null);
     }
   }, [beginScan, beginBackup]);
 
@@ -814,6 +843,7 @@ export function useBackupFlow(api: Api): BackupFlow {
     downloadTool,
     stopDownload,
     toggleKind,
+    togglePersonalKind,
     chooseFolder,
     startBackup,
     pause,

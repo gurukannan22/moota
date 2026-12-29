@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { BackupReport } from "../api";
 import { poseOf, stageOf, type Talk } from "../talk";
 import { talkLines } from "../words";
-import { Finished } from "./Finished";
+import { Finished, finishedHeading } from "./Finished";
 
 function talkFor(report: BackupReport): Talk {
   const state = {
@@ -31,6 +31,13 @@ function cleanReport(): BackupReport {
     failed: [],
     refused: [],
     skipped: [],
+    personal: [
+      { kind: "messages", saved: 0, attachments: 0, refused: null, problems: [] },
+      { kind: "contacts", saved: 0, attachments: 0, refused: null, problems: [] },
+      { kind: "calls", saved: 0, attachments: 0, refused: null, problems: [] },
+      { kind: "calendar", saved: 0, attachments: 0, refused: null, problems: [] },
+    ],
+    personalLeftOut: [],
     folder: "/Users/me/Moota/Pixel 8",
   };
 }
@@ -130,6 +137,145 @@ describe("Finished", () => {
       expect(screen.getByText("No new files were copied")).toBeTruthy();
       expect(screen.queryByText("Nothing new to copy")).toBeNull();
     }
+    const fileIssue = { ...nothingNewReport, failed: [{ path: "Internal/a.jpg", reason: "Read error" }] };
+    expect(finishedHeading(fileIssue)).toBe("Backed up, except for some files");
+  });
+
+  it("summarizes saved personal lists, including empty lists and attachments", () => {
+    const report = {
+      ...cleanReport(),
+      personal: [
+        { kind: "messages" as const, saved: 1204, attachments: 36, refused: null, problems: [] },
+        { kind: "contacts" as const, saved: 0, attachments: 0, refused: null, problems: [] },
+        { kind: "calls" as const, saved: 12, attachments: 0, refused: null, problems: [] },
+        { kind: "calendar" as const, saved: 3, attachments: 0, refused: null, problems: [] },
+      ],
+    };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByText("1,204 messages saved, with 36 pictures and other attachments")).toBeTruthy();
+    expect(screen.getByText("No contacts found")).toBeTruthy();
+    expect(screen.getByText("12 calls saved")).toBeTruthy();
+    expect(screen.getByText("3 calendar events saved")).toBeTruthy();
+    expect(screen.getByText(/Drafts and picture messages never downloaded/)).toBeTruthy();
+  });
+
+  it("names refused and left out lists without calling them saved or zero", () => {
+    const report = {
+      ...cleanReport(),
+      personal: [
+        { kind: "messages" as const, saved: null, attachments: 0, refused: "blocked", problems: [] },
+        { kind: "calendar" as const, saved: null, attachments: 0, refused: "blocked", problems: [] },
+      ],
+      personalLeftOut: ["contacts" as const, "calls" as const],
+    };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByText("Moota could not read your messages. They are not in this backup.")).toBeTruthy();
+    expect(screen.getByText("Moota could not read your calendar. It is not in this backup.")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "You left these out" })).toBeTruthy();
+    expect(screen.getByText(/This backup does not include messages, contacts, call history and calendar\./)).toBeTruthy();
+    expect(screen.queryByText(/0 messages saved/)).toBeNull();
+    expect(talkFor(report).stage).toBe("someLeft");
+  });
+
+  it("names every unread personal list with the right pronoun", () => {
+    const report = {
+      ...cleanReport(),
+      personal: (["messages", "contacts", "calls", "calendar"] as const).map((kind) => ({
+        kind,
+        saved: null,
+        attachments: 0,
+        refused: null,
+        problems: [],
+      })),
+      personalLeftOut: [],
+    };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByText("Moota could not read your messages. They are not in this backup.")).toBeTruthy();
+    expect(screen.getByText("Moota could not read your contacts. They are not in this backup.")).toBeTruthy();
+    expect(screen.getByText("Moota could not read your call history. It is not in this backup.")).toBeTruthy();
+    expect(screen.getByText("Moota could not read your calendar. It is not in this backup.")).toBeTruthy();
+  });
+
+  it("puts personal problems in their own group and avoids a cheerful stage", () => {
+    const report = {
+      ...cleanReport(),
+      personal: cleanReport().personal.map((item) => item.kind === "calendar"
+        ? { ...item, saved: 2, problems: ["One event was left out."] }
+        : item),
+    };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByRole("heading", { name: "Problems saving calendar" })).toBeTruthy();
+    expect(screen.getByText("One event was left out.")).toBeTruthy();
+    expect(talkFor(report).stage).toBe("someLeft");
+    expect(screen.getByRole("heading", { name: "Backed up, except for some things" })).toBeTruthy();
+  });
+
+  it("names a personal list missing when the run never reached or left it out", () => {
+    const report = { ...cleanReport(), personal: cleanReport().personal.filter((item) => item.kind !== "contacts") };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByText(/This backup does not include contacts\. Data kept/)).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Backed up, except for some things" })).toBeTruthy();
+    expect(talkFor(report).stage).toBe("someLeft");
+    expect(screen.getByText(/Data kept inside apps/)).toBeTruthy();
+    expect(screen.queryByText(/Drafts and picture messages never downloaded/)).toBeNull();
+  });
+
+  it("joins missing personal list names as a sentence", () => {
+    const report = {
+      ...cleanReport(),
+      personal: [{ kind: "calendar" as const, saved: 0, attachments: 0, refused: null, problems: [] }],
+    };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByText(/This backup does not include messages, contacts and call history\./)).toBeTruthy();
+  });
+
+  it("uses singular counts and joins the notice with one space", () => {
+    const report = {
+      ...cleanReport(),
+      personal: [
+        { kind: "messages" as const, saved: 1, attachments: 1, refused: null, problems: [] },
+        { kind: "contacts" as const, saved: 1, attachments: 0, refused: null, problems: [] },
+        { kind: "calls" as const, saved: 1, attachments: 0, refused: null, problems: [] },
+        { kind: "calendar" as const, saved: 1, attachments: 0, refused: null, problems: [] },
+      ],
+    };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByText("1 message saved, with 1 picture or other attachment")).toBeTruthy();
+    expect(screen.getByText("1 contact saved")).toBeTruthy();
+    expect(screen.getByText("1 call saved")).toBeTruthy();
+    expect(screen.getByText("1 calendar event saved")).toBeTruthy();
+    expect(screen.getByText("Data kept inside apps, such as WhatsApp chats Android does not share, is not included. Drafts and picture messages never downloaded are not included. Keep the phone as it is until you have moved what is missing.")).toBeTruthy();
+  });
+
+  it("shows an empty saved list as found, not as zero saved", () => {
+    const report = { ...cleanReport(), personal: [
+      { kind: "messages" as const, saved: 0, attachments: 0, refused: null, problems: [] },
+      { kind: "contacts" as const, saved: 0, attachments: 0, refused: null, problems: [] },
+      { kind: "calls" as const, saved: 0, attachments: 0, refused: null, problems: [] },
+      { kind: "calendar" as const, saved: 0, attachments: 0, refused: null, problems: [] },
+    ] };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByText("No messages found")).toBeTruthy();
+    expect(screen.getByText("No contacts found")).toBeTruthy();
+    expect(screen.getByText("No calls found")).toBeTruthy();
+    expect(screen.getByText("No calendar events found")).toBeTruthy();
+    expect(screen.queryByText(/0 (messages|contacts|calls|calendar events) saved/)).toBeNull();
+  });
+
+  it("does not hide a newly saved personal list behind Nothing new to copy", () => {
+    const report = {
+      ...cleanReport(),
+      copied: 0,
+      copiedBytes: 0,
+      alreadyHad: 12,
+      personal: [
+        { kind: "messages" as const, saved: 2, attachments: 0, refused: null, problems: [] },
+        ...cleanReport().personal.filter((item) => item.kind !== "messages"),
+      ],
+    };
+    render(<Finished report={report} talk={talkFor(report)} onOpenFolder={okOpen()} onStartOver={vi.fn()} />);
+    expect(screen.getByText("2 messages saved")).toBeTruthy();
+    expect(screen.queryByText("Nothing new to copy")).toBeNull();
   });
 
   it("disables Open backup folder while running, shows errors, and clears them on retry", async () => {
@@ -205,7 +351,7 @@ describe("Finished", () => {
     expect(screen.getByText("Read error")).toBeTruthy();
     expect(screen.queryByText(/—/)).toBeNull();
 
-    const notice = screen.getByText(/This backup does not include messages/);
+    const notice = screen.getByText(/Data kept inside apps/);
     const failedHeading = screen.getByRole("heading", {
       level: 2,
       name: "Could not copy (2 files)",

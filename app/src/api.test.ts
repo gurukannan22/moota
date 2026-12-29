@@ -89,6 +89,8 @@ describe("api commands and events", () => {
       failed: [],
       refused: [],
       skipped: [],
+      personal: [],
+      personalLeftOut: [],
       folder: "/home/u/Moota/Pixel 8",
     };
 
@@ -124,7 +126,10 @@ describe("api commands and events", () => {
     await api.downloadTool();
     expect(await api.scanPhone("S1")).toEqual(scanResult);
     expect(
-      await api.startBackup("S1", "/home/u/Moota/Pixel 8", ["photos"]),
+      await api.startBackup("S1", "/home/u/Moota/Pixel 8", {
+        kinds: ["photos"],
+        personal: ["messages", "calls"],
+      }),
     ).toEqual(report);
     await api.stopJob();
     expect(await api.suggestFolder("S1", "Pixel 8")).toEqual(destination);
@@ -142,7 +147,7 @@ describe("api commands and events", () => {
         args: {
           serial: "S1",
           folder: "/home/u/Moota/Pixel 8",
-          kinds: ["photos"],
+          choices: { kinds: ["photos"], personal: ["messages", "calls"] },
         },
       },
       { cmd: "stop_job", args: {} },

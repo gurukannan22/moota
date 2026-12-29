@@ -152,9 +152,11 @@ export function App({ api = realApi }: AppProps) {
             scan={state.scan}
             destination={state.destination}
             selected={state.selected}
+            selectedPersonal={state.selectedPersonal}
             error={state.error}
             talk={talk}
             onToggleKind={flow.toggleKind}
+            onTogglePersonalKind={flow.togglePersonalKind}
             onChooseFolder={flow.chooseFolder}
             onStartBackup={flow.startBackup}
           />

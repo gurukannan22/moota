@@ -63,6 +63,13 @@ const sampleReport: BackupReport = {
   failed: [],
   refused: [],
   skipped: [],
+  personal: [
+    { kind: "messages", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "contacts", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "calls", saved: 0, attachments: 0, refused: null, problems: [] },
+    { kind: "calendar", saved: 0, attachments: 0, refused: null, problems: [] },
+  ],
+  personalLeftOut: [],
   folder: sampleDest.folder,
 };
 
@@ -184,10 +191,26 @@ describe("reduceFlow", () => {
     expect(ready).toMatchObject({
       step: "ready",
       selected: ["photos", "music"],
+      selectedPersonal: ["messages", "contacts", "calls", "calendar"],
     });
     expect(reduceFlow(ready, { type: "progress", progress: sampleProgress })).toBe(
       ready,
     );
+  });
+
+  it("keeps personal choices through pause and reconnect", () => {
+    const ready = reduceFlow(reduceFlow(initialFlowState, { type: "scanStarted", phone: phoneA }), {
+      type: "scanSucceeded", scan: sampleScan, destination: sampleDest,
+    });
+    const personal = ["messages", "calendar"] as const;
+    const copying = reduceFlow(ready, {
+      type: "backupStarted", phone: phoneA, folder: sampleDest.folder,
+      kinds: ["photos"], personal: [...personal], progress: null,
+    });
+    const paused = reduceFlow(copying, { type: "backupStopped" });
+    expect(paused).toMatchObject({ step: "paused", personal });
+    const unplugged = reduceFlow(copying, { type: "backupUnplugged" });
+    expect(unplugged).toMatchObject({ step: "unplugged", personal });
   });
 
   it("tags connect errors with where they came from", () => {
@@ -420,6 +443,10 @@ describe("useBackupFlow", () => {
     act(() => {
       result.current.toggleKind("photos");
       result.current.toggleKind("music");
+      result.current.togglePersonalKind("messages");
+      result.current.togglePersonalKind("contacts");
+      result.current.togglePersonalKind("calls");
+      result.current.togglePersonalKind("calendar");
     });
     act(() => {
       result.current.startBackup();
@@ -433,6 +460,7 @@ describe("useBackupFlow", () => {
     // Selecting again and calling startBackup twice in one tick starts only once.
     act(() => {
       result.current.toggleKind("photos");
+      result.current.togglePersonalKind("calls");
     });
     const backupRun = deferred<BackupReport>();
     harness.startBackup.mockReturnValueOnce(backupRun.promise);
@@ -457,6 +485,54 @@ describe("useBackupFlow", () => {
     });
     await flushMicrotasks();
     expect(result.current.state).toMatchObject({ step: "finished" });
+    expect(harness.startBackup).toHaveBeenNthCalledWith(2, "A", sampleDest.folder, {
+      kinds: ["photos"],
+      personal: ["calls"],
+    });
+  });
+
+  it("starts a personal-only backup and refuses when neither choice is selected", async () => {
+    const personalHarness = makeFakeApi();
+    personalHarness.phoneStatus.mockResolvedValue({ state: "ready", phone: phoneA });
+    const personalHook = renderHook(() => useBackupFlow(personalHarness.api));
+    await flushMicrotasks();
+    act(() => {
+      personalHook.result.current.toggleKind("photos");
+      personalHook.result.current.toggleKind("music");
+      personalHook.result.current.togglePersonalKind("messages");
+      personalHook.result.current.togglePersonalKind("calls");
+      personalHook.result.current.togglePersonalKind("calendar");
+    });
+    act(() => {
+      personalHook.result.current.startBackup();
+    });
+    expect(personalHarness.startBackup).toHaveBeenCalledWith("A", sampleDest.folder, {
+      kinds: [],
+      personal: ["contacts"],
+    });
+    await flushMicrotasks();
+    personalHook.unmount();
+
+    const emptyHarness = makeFakeApi();
+    emptyHarness.phoneStatus.mockResolvedValue({ state: "ready", phone: phoneA });
+    const emptyHook = renderHook(() => useBackupFlow(emptyHarness.api));
+    await flushMicrotasks();
+    act(() => {
+      emptyHook.result.current.toggleKind("photos");
+      emptyHook.result.current.toggleKind("music");
+      for (const kind of ["messages", "contacts", "calls", "calendar"] as const) {
+        emptyHook.result.current.togglePersonalKind(kind);
+      }
+    });
+    act(() => {
+      emptyHook.result.current.startBackup();
+    });
+    expect(emptyHarness.startBackup).not.toHaveBeenCalled();
+    expect(emptyHook.result.current.state).toMatchObject({
+      step: "ready",
+      error: { code: "badInput", message: "Choose at least one kind to back up." },
+    });
+    emptyHook.unmount();
   });
 
   it("resumes unplugged backup only when the same serial is ready and updates status while waiting", async () => {
@@ -470,6 +546,8 @@ describe("useBackupFlow", () => {
     act(() => {
       result.current.startBackup();
     });
+    const choices = { kinds: ["photos", "music"], personal: ["messages", "contacts", "calls", "calendar"] };
+    expect(harness.startBackup).toHaveBeenNthCalledWith(1, "A", sampleDest.folder, choices);
     act(() => {
       harness.emitProgress(sampleProgress);
     });
@@ -523,6 +601,7 @@ describe("useBackupFlow", () => {
     });
     await flushMicrotasks();
     expect(harness.startBackup).toHaveBeenCalledTimes(2);
+    expect(harness.startBackup).toHaveBeenNthCalledWith(2, "A", sampleDest.folder, choices);
     expect(result.current.state).toMatchObject({ step: "finished" });
   });
 
@@ -537,6 +616,8 @@ describe("useBackupFlow", () => {
     act(() => {
       result.current.startBackup();
     });
+    const choices = { kinds: ["photos", "music"], personal: ["messages", "contacts", "calls", "calendar"] };
+    expect(harness.startBackup).toHaveBeenNthCalledWith(1, "A", sampleDest.folder, choices);
 
     // If stopJob rejects, pausing clears so user can try again.
     harness.stopJob.mockRejectedValueOnce(new Error("rpc fail"));
@@ -579,6 +660,7 @@ describe("useBackupFlow", () => {
       result.current.resume();
     });
     expect(harness.startBackup).toHaveBeenCalledTimes(2);
+    expect(harness.startBackup).toHaveBeenNthCalledWith(2, "A", sampleDest.folder, choices);
     act(() => {
       result.current.pause();
     });

@@ -4,6 +4,7 @@ use crate::jobs::JobState;
 use moota_engine::adb::{self, Server};
 use moota_engine::backup::{self, BackupRecord, KindTotal, Phone, Progress, Report};
 use moota_engine::kinds::Kind;
+use moota_engine::personal::save::PersonalKind;
 use moota_engine::tools;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -76,8 +77,16 @@ pub struct Destination {
     pub last_backup: Option<BackupRecord>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupChoices {
+    pub kinds: Vec<Kind>,
+    pub personal: Vec<PersonalKind>,
+}
+
 pub struct ProgressGate {
     last_sent: Option<Instant>,
+    last_personal: Option<PersonalKind>,
 }
 
 impl Default for ProgressGate {
@@ -88,28 +97,61 @@ impl Default for ProgressGate {
 
 impl ProgressGate {
     pub fn new() -> Self {
-        Self { last_sent: None }
+        Self {
+            last_sent: None,
+            last_personal: None,
+        }
     }
 
     /// Allows the first event immediately, the final event always, and otherwise at most
     /// one event per 100 ms.
     pub fn should_send(&mut self, now: Instant, is_final: bool) -> bool {
-        if is_final {
+        if is_final
+            || self.last_sent.is_none()
+            || self
+                .last_sent
+                .is_some_and(|last| now.duration_since(last) >= PROGRESS_INTERVAL)
+        {
             self.last_sent = Some(now);
-            return true;
-        }
-        match self.last_sent {
-            None => {
-                self.last_sent = Some(now);
-                true
-            }
-            Some(last) if now.duration_since(last) >= PROGRESS_INTERVAL => {
-                self.last_sent = Some(now);
-                true
-            }
-            Some(_) => false,
+            true
+        } else {
+            false
         }
     }
+
+    pub fn should_send_backup(
+        &mut self,
+        now: Instant,
+        progress: &Progress,
+        is_final: bool,
+    ) -> bool {
+        let current_personal = progress.personal.as_ref().map(|p| p.kind);
+        let send = progress_should_send(
+            self.last_sent,
+            self.last_personal,
+            now,
+            current_personal,
+            is_final,
+        );
+        self.last_personal = current_personal;
+        if send {
+            self.last_sent = Some(now);
+        }
+        send
+    }
+}
+
+fn progress_should_send(
+    last_sent: Option<Instant>,
+    previous_personal: Option<PersonalKind>,
+    now: Instant,
+    current_personal: Option<PersonalKind>,
+    is_final: bool,
+) -> bool {
+    if is_final || last_sent.is_none() || current_personal != previous_personal {
+        return true;
+    }
+    last_sent.is_some_and(|last| now.duration_since(last) >= PROGRESS_INTERVAL)
 }
 
 fn is_final_tool_progress(done_bytes: u64, total_bytes: Option<u64>) -> bool {
@@ -281,7 +323,18 @@ fn start_backup_with(
     kinds: &[Kind],
     emit_progress: impl FnMut(&Progress),
 ) -> Result<BackupReport, AppError> {
-    start_backup_using(server, jobs, serial, folder, kinds, || (), emit_progress)
+    start_backup_using(
+        server,
+        jobs,
+        serial,
+        folder,
+        &BackupChoices {
+            kinds: kinds.to_vec(),
+            personal: Vec::new(),
+        },
+        || (),
+        emit_progress,
+    )
 }
 
 fn start_backup_using<A>(
@@ -289,7 +342,7 @@ fn start_backup_using<A>(
     jobs: &JobState,
     serial: &str,
     folder: &str,
-    kinds: &[Kind],
+    choices: &BackupChoices,
     hold_awake: impl FnOnce() -> A,
     mut emit_progress: impl FnMut(&Progress),
 ) -> Result<BackupReport, AppError> {
@@ -299,11 +352,19 @@ fn start_backup_using<A>(
         ));
     }
     let folder_path = validate_folder(folder)?;
-    if kinds.is_empty() {
-        return Err(AppError::bad_input(
-            "Choose at least one kind of file to back up.",
-        ));
+    if choices.kinds.is_empty() && choices.personal.is_empty() {
+        return Err(AppError::bad_input("Choose at least one kind to back up."));
     }
+    let mut unique_personal = Vec::new();
+    for kind in PersonalKind::ALL {
+        if choices.personal.contains(&kind) {
+            unique_personal.push(kind);
+        }
+    }
+    let unique_kinds: Vec<Kind> = Kind::ALL
+        .into_iter()
+        .filter(|kind| choices.kinds.contains(kind))
+        .collect();
     let guard = jobs.try_start()?;
     // Declared after `guard` so Rust drops the sleep hold before freeing the job slot.
     let _awake = hold_awake();
@@ -316,21 +377,30 @@ fn start_backup_using<A>(
         model,
     };
     let mut gate = ProgressGate::new();
+    let mut last_personal = None;
     let report = backup::run(
         &server,
         &phone,
         &scan,
-        kinds,
-        // Nothing personal until the screens can show a list the phone refused.
-        &[],
+        &unique_kinds,
+        &unique_personal,
         folder_path,
         &mut |progress| {
-            if gate.should_send(Instant::now(), is_final_backup_progress(progress)) {
+            if progress.personal.is_some() {
+                last_personal = Some(progress.clone());
+            } else if let Some(final_personal) = last_personal.take() {
+                emit_progress(&final_personal);
+            }
+            if gate.should_send_backup(Instant::now(), progress, is_final_backup_progress(progress))
+            {
                 emit_progress(progress);
             }
         },
     )
     .map_err(|err| AppError::from_chain(err.chain(), format!("{err:#}")))?;
+    if let Some(final_personal) = last_personal {
+        emit_progress(&final_personal);
+    }
     // Remember the folder whenever a report comes back, including finished: false.
     jobs.set_last_backup_folder(folder_path.to_path_buf());
     Ok(BackupReport {
@@ -450,7 +520,7 @@ pub async fn start_backup(
     state: tauri::State<'_, JobState>,
     serial: String,
     folder: String,
-    kinds: Vec<Kind>,
+    choices: BackupChoices,
 ) -> Result<BackupReport, AppError> {
     let jobs = state.inner().clone();
     let app_bg = app.clone();
@@ -460,7 +530,7 @@ pub async fn start_backup(
             &jobs,
             &serial,
             &folder,
-            &kinds,
+            &choices,
             Awake::hold,
             |progress| {
                 let _ = app_bg.emit("progress", progress);
@@ -567,7 +637,7 @@ pub async fn stop_and_close(
 mod tests {
     use super::*;
     use crate::errors::ErrorCode;
-    use fake_phone::{FakePhone, INTERNAL_ROOT};
+    use fake_phone::{FakePhone, INTERNAL_ROOT, Value};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
@@ -697,6 +767,103 @@ mod tests {
 
     fn backup_folder(dir: &tempfile::TempDir) -> String {
         dir.path().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn start_backup_saves_deduplicated_personal_choices_with_no_file_kinds() {
+        let phone = FakePhone::start();
+        phone.put_row(
+            "content://sms",
+            &[
+                ("_id", Value::Int(1)),
+                ("date", Value::Int(1_700_000_000_000)),
+                ("type", Value::Int(1)),
+                ("thread_id", Value::Int(8)),
+                ("read", Value::Int(1)),
+                ("address", Value::Text("+10000000000".into())),
+                ("body", Value::Text("Invented message".into())),
+            ],
+        );
+        phone.put_row(
+            "content://mms",
+            &[
+                ("_id", Value::Int(1)),
+                ("date", Value::Null),
+                ("msg_box", Value::Int(1)),
+                ("thread_id", Value::Null),
+                ("read", Value::Int(1)),
+                ("m_type", Value::Int(132)),
+                ("sub_cs", Value::Null),
+                ("sub", Value::Null),
+            ],
+        );
+        phone.remove_row("content://mms", 1);
+        phone.put_row(
+            "content://mms/part",
+            &[
+                ("_id", Value::Int(1)),
+                ("mid", Value::Int(1)),
+                ("seq", Value::Int(0)),
+                ("chset", Value::Null),
+                ("ct", Value::Text("text/plain".into())),
+                ("name", Value::Null),
+                ("cl", Value::Null),
+                ("text", Value::Null),
+            ],
+        );
+        phone.remove_row("content://mms/part", 1);
+        phone.refuse_provider("content://com.android.calendar/calendars");
+
+        let server = Server::new(phone.addr());
+        let jobs = JobState::new();
+        let dest = tempfile::tempdir().unwrap();
+        let folder = backup_folder(&dest);
+        let choices = BackupChoices {
+            kinds: Vec::new(),
+            personal: vec![
+                PersonalKind::Messages,
+                PersonalKind::Messages,
+                PersonalKind::Calendar,
+            ],
+        };
+        let mut progress = Vec::new();
+        let report = start_backup_using(
+            &server,
+            &jobs,
+            phone.serial(),
+            &folder,
+            &choices,
+            || (),
+            |item| progress.push(item.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(report.report.personal.len(), 2);
+        let messages = report
+            .report
+            .personal
+            .iter()
+            .find(|item| item.kind == PersonalKind::Messages)
+            .unwrap();
+        assert_eq!(messages.saved, Some(1));
+        assert_eq!(messages.refused, None);
+        let calendar = report
+            .report
+            .personal
+            .iter()
+            .find(|item| item.kind == PersonalKind::Calendar)
+            .unwrap();
+        assert!(calendar.saved.is_none());
+        assert!(calendar.refused.is_some());
+        assert_eq!(
+            report.report.personal_left_out,
+            vec![PersonalKind::Contacts, PersonalKind::Calls]
+        );
+        assert!(progress.iter().any(|item| {
+            item.personal
+                .as_ref()
+                .is_some_and(|part| part.kind == PersonalKind::Messages)
+        }));
     }
 
     #[test]
@@ -852,6 +1019,7 @@ mod tests {
         let err = start_backup_with(&server, &jobs, phone.serial(), &abs_folder, &[], |_| {})
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadInput);
+        assert!(!jobs.is_running());
 
         let err = start_backup_with(
             &server,
@@ -915,6 +1083,39 @@ mod tests {
         };
         assert!(!is_final_backup_progress(&partial));
         assert!(is_final_backup_progress(&done));
+    }
+
+    #[test]
+    fn personal_progress_gate_sends_first_change_waits_and_sends_final() {
+        let start = Instant::now();
+        assert!(progress_should_send(
+            None,
+            None,
+            start,
+            Some(PersonalKind::Messages),
+            false
+        ));
+        assert!(progress_should_send(
+            Some(start),
+            Some(PersonalKind::Messages),
+            start + Duration::from_millis(1),
+            Some(PersonalKind::Contacts),
+            false,
+        ));
+        assert!(!progress_should_send(
+            Some(start),
+            Some(PersonalKind::Messages),
+            start + Duration::from_millis(1),
+            Some(PersonalKind::Messages),
+            false,
+        ));
+        assert!(progress_should_send(
+            Some(start),
+            Some(PersonalKind::Messages),
+            start + Duration::from_millis(1),
+            Some(PersonalKind::Messages),
+            true,
+        ));
     }
 
     #[cfg(unix)]
@@ -1104,7 +1305,10 @@ mod tests {
             &jobs,
             phone.serial(),
             &folder,
-            &Kind::ALL,
+            &BackupChoices {
+                kinds: Kind::ALL.to_vec(),
+                personal: Vec::new(),
+            },
             || bk_tracker.hold(),
             |_| {
                 if bk_tracker.held() == 1 {
@@ -1173,7 +1377,10 @@ mod tests {
             &jobs,
             phone.serial(),
             &folder,
-            &Kind::ALL,
+            &BackupChoices {
+                kinds: Kind::ALL.to_vec(),
+                personal: Vec::new(),
+            },
             || tracker.hold(),
             |_| {},
         )
@@ -1206,7 +1413,10 @@ mod tests {
             &jobs,
             phone.serial(),
             &folder,
-            &Kind::ALL,
+            &BackupChoices {
+                kinds: Kind::ALL.to_vec(),
+                personal: Vec::new(),
+            },
             || crate::awake::unwrap_hold(Err::<FakeAwake, _>("denied")),
             |_| {},
         )

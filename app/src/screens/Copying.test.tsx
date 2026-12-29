@@ -32,12 +32,82 @@ function handlers() {
 }
 
 describe("Copying", () => {
+  it("shows personal progress only, with a count when known and no file totals", () => {
+    const base: CopyingState = {
+      step: "copying",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      personal: ["messages"],
+      progress: {
+        ...sampleProgress,
+        personal: { kind: "messages", done: 4, total: 9 },
+      },
+      pausing: false,
+    };
+    const { container, rerender } = render(<Copying state={base} talk={talkFor(base)} {...handlers()} />);
+    expect(screen.getByRole("heading", { name: "Saving your messages" })).toBeTruthy();
+    expect(screen.getByText("4 of 9")).toBeTruthy();
+    expect(screen.queryByText(/files|bytes|left/)).toBeNull();
+    expect(container.querySelector("img")?.getAttribute("src")).toContain("moota-chats.svg");
+
+    for (const personal of [
+      { kind: "contacts" as const },
+      { kind: "calendar" as const, done: 0, total: 0 },
+    ]) {
+      const state = { ...base, progress: { ...sampleProgress, personal } };
+      rerender(<Copying state={state} talk={talkFor(state)} {...handlers()} />);
+      expect(screen.getByText("Reading from the phone")).toBeTruthy();
+    }
+
+    const fileState = { ...base, progress: { ...sampleProgress, personal: undefined } };
+    rerender(<Copying state={fileState} talk={talkFor(fileState)} {...handlers()} />);
+    expect(screen.getByRole("heading", { name: "Copying songs" })).toBeTruthy();
+  });
+
+  it("keeps personal counts while paused and hides unknown counts", () => {
+    const base: CopyingState = {
+      step: "paused",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      personal: ["messages"],
+      progress: { ...sampleProgress, personal: { kind: "messages", done: 1204, total: 15000 } },
+    };
+    const { container, rerender } = render(<Copying state={base} talk={talkFor(base)} {...handlers()} />);
+    expect(screen.getByText("1,204 of 15,000")).toBeTruthy();
+    expect(screen.queryByText("Reading from the phone")).toBeNull();
+    expect(screen.queryByText(/bytes|files|left/)).toBeNull();
+
+    const unknown = { ...base, progress: { ...sampleProgress, personal: { kind: "messages" as const } } };
+    rerender(<Copying state={unknown} talk={talkFor(unknown)} {...handlers()} />);
+    expect(screen.queryByText("Reading from the phone")).toBeNull();
+    expect(screen.queryByText(/of/)).toBeNull();
+    expect(container.querySelector("p")).toBeNull();
+  });
+
+  it("hides file percentage and progress value while saving a personal list", () => {
+    const state: CopyingState = {
+      step: "copying",
+      phone: { serial: "S1", model: "Pixel 8" },
+      folder: "/backup",
+      kinds: ["music"],
+      personal: ["contacts"],
+      progress: { ...sampleProgress, doneBytes: 50, totalBytes: 100, personal: { kind: "contacts", done: 1, total: 2 } },
+      pausing: false,
+    };
+    const { container } = render(<Copying state={state} talk={talkFor(state)} {...handlers()} />);
+    expect(screen.queryByText("50%")).toBeNull();
+    expect(screen.getByRole("progressbar", { name: "Saving your contacts" }).hasAttribute("aria-valuenow")).toBe(false);
+    expect(container.textContent).not.toContain("50%");
+  });
   it("shows Getting ready and an empty progressbar before the first event", () => {
     const state: CopyingState = {
       step: "copying",
       phone: { serial: "S1", model: "Pixel 8" },
       folder: "/backup",
       kinds: ["music"],
+      personal: [],
       progress: null,
       pausing: false,
     };
@@ -63,6 +133,7 @@ describe("Copying", () => {
       phone: { serial: "S1", model: "Pixel 8" },
       folder: "/backup",
       kinds: ["music"],
+      personal: [],
       progress: {
         ...sampleProgress,
         doneFiles: 41_000,
@@ -97,6 +168,7 @@ describe("Copying", () => {
       phone: { serial: "S1", model: "Pixel 8" },
       folder: "/backup",
       kinds: ["music"],
+      personal: [],
       progress: {
         ...sampleProgress,
         doneFiles: 1,
@@ -120,6 +192,7 @@ describe("Copying", () => {
       phone: { serial: "S1", model: "Pixel 8" },
       folder: "/backup",
       kinds: ["music"],
+      personal: [],
       progress: sampleProgress,
     };
     const { container } = render(
@@ -146,6 +219,7 @@ describe("Copying", () => {
       phone: { serial: "S1", model: "Pixel 8" },
       folder: "/backup",
       kinds: ["music"],
+      personal: [],
       progress: sampleProgress,
       status: null,
     };
@@ -169,6 +243,7 @@ describe("Copying", () => {
       phone: { serial: "S1", model: "Pixel 8" },
       folder: "/backup",
       kinds: ["music"],
+      personal: [],
       progress: sampleProgress,
       status: { state: "unauthorized" },
     };
@@ -189,6 +264,7 @@ describe("Copying", () => {
       phone: { serial: "S1", model: "Pixel 8" },
       folder: "/backup",
       kinds: ["music"],
+      personal: [],
       progress: sampleProgress,
       status: { state: "offline" },
     };
