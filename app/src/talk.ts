@@ -1,10 +1,26 @@
 import { useEffect, useState } from "react";
+import type { PersonalKind } from "./api";
 import type { FlowState } from "./flow";
 import type { MascotPose } from "./parts/Mascot";
 import { TALK, type Stage } from "./words";
 import { hasSomethingLeft } from "./report";
 
 export const JUST_CONNECTED_MS = 1600;
+
+const PERSONAL_STAGES = {
+  messages: "savingMessages",
+  contacts: "savingContacts",
+  calls: "savingCalls",
+  calendar: "savingCalendar",
+} as const satisfies Record<PersonalKind, Stage>;
+
+/** Matches the poses in `TALK`, for "keep" stages such as pausing. */
+const PERSONAL_POSES = {
+  messages: "chats",
+  contacts: "contacts",
+  calls: "contacts",
+  calendar: "documents",
+} as const satisfies Record<PersonalKind, MascotPose>;
 
 export interface Talk {
   stage: Stage;
@@ -47,12 +63,7 @@ export function stageOf(state: FlowState, justConnected: boolean): Stage {
         return "workingOut";
       }
       if (state.progress.personal !== undefined) {
-        return ({
-          messages: "savingMessages",
-          contacts: "savingContacts",
-          calls: "savingCalls",
-          calendar: "savingCalendar",
-        } as const)[state.progress.personal.kind];
+        return PERSONAL_STAGES[state.progress.personal.kind];
       }
       return state.progress.kind;
     case "paused":
@@ -87,7 +98,9 @@ export function poseOf(state: FlowState, stage: Stage): MascotPose {
     return pose;
   }
   if (state.step === "copying" && state.progress !== null) {
-    if (state.progress.personal !== undefined) return "documents";
+    if (state.progress.personal !== undefined) {
+      return PERSONAL_POSES[state.progress.personal.kind];
+    }
     return state.progress.kind;
   }
   return "looking";

@@ -47,7 +47,6 @@ function formatKindCount(kind: Kind, count: number): string {
     case "music":
       return formatCount(count, "song", "songs");
     case "documents":
-      return formatCount(count, "document", "documents");
     case "chats":
     case "other":
       return formatCount(count, "file", "files");
@@ -136,7 +135,6 @@ export function Ready({
         )}
 
         <h2 className={styles.personalHeading}>Personal information</h2>
-        <p className={styles.personalNote}>Moota reads these from the phone and saves them in your backup folder.</p>
         <div className={styles.personalTiles} role="group" aria-label="Personal information">
           {([
             ["messages", "Messages"],

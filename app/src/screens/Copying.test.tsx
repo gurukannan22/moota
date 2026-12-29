@@ -49,7 +49,7 @@ describe("Copying", () => {
     expect(screen.getByRole("heading", { name: "Saving your messages" })).toBeTruthy();
     expect(screen.getByText("4 of 9")).toBeTruthy();
     expect(screen.queryByText(/files|bytes|left/)).toBeNull();
-    expect(container.querySelector("img")?.getAttribute("src")).toContain("moota-documents.svg");
+    expect(container.querySelector("img")?.getAttribute("src")).toContain("moota-chats.svg");
 
     for (const personal of [
       { kind: "contacts" as const },

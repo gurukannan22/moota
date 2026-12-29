@@ -2,6 +2,7 @@ import type { Kind } from "../api";
 import askingUrl from "../assets/mascot/moota-asking.svg";
 import chatsUrl from "../assets/mascot/moota-chats.svg";
 import connectedUrl from "../assets/mascot/moota-connected.svg";
+import contactsUrl from "../assets/mascot/moota-contacts.svg";
 import documentsUrl from "../assets/mascot/moota-documents.svg";
 import doneUrl from "../assets/mascot/moota-done.svg";
 import lookingUrl from "../assets/mascot/moota-looking.svg";
@@ -26,6 +27,7 @@ export type MascotPose =
   | "unplugged"
   | "done"
   | "oops"
+  | "contacts"
   | Kind;
 
 export const MASCOT_URLS: Record<MascotPose, string> = {
@@ -38,6 +40,7 @@ export const MASCOT_URLS: Record<MascotPose, string> = {
   unplugged: unpluggedUrl,
   done: doneUrl,
   oops: oopsUrl,
+  contacts: contactsUrl,
   photos: photosUrl,
   videos: videosUrl,
   music: musicUrl,

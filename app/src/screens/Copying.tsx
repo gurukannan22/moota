@@ -159,7 +159,7 @@ export function Copying({
           </div>
           <Trip
             mode={progress !== null ? "running" : "preparing"}
-            pose={personal !== undefined ? "documents" : talk.pose}
+            pose={talk.pose}
             label={heading}
             value={pct}
           />
