@@ -76,6 +76,12 @@ function createFakeApi(overrides: Partial<Api> = {}) {
     ),
     openBackupFolder: vi.fn<Api["openBackupFolder"]>(() => Promise.resolve()),
     stopAndClose: vi.fn<Api["stopAndClose"]>(() => Promise.resolve()),
+    findDuplicates: vi.fn<Api["findDuplicates"]>(() =>
+      Promise.reject(new Error("unexpected find duplicates")),
+    ),
+    removeDuplicates: vi.fn<Api["removeDuplicates"]>(() =>
+      Promise.reject(new Error("unexpected remove duplicates")),
+    ),
     onProgress: vi.fn<Api["onProgress"]>((cb) => {
       progressHandler = cb;
       return Promise.resolve(noopUnlisten);
@@ -84,6 +90,9 @@ function createFakeApi(overrides: Partial<Api> = {}) {
       toolProgressHandler = cb;
       return Promise.resolve(noopUnlisten);
     }),
+    onDuplicatesProgress: vi.fn<Api["onDuplicatesProgress"]>(() =>
+      Promise.resolve(noopUnlisten),
+    ),
     onCloseAsked: vi.fn<Api["onCloseAsked"]>((cb) => {
       closeHandler = cb;
       return Promise.resolve(noopUnlisten);

@@ -124,6 +124,12 @@ function makeFakeApi(): FakeApiHarness {
     .fn<Api["openBackupFolder"]>()
     .mockResolvedValue(undefined);
   const stopAndClose = vi.fn<Api["stopAndClose"]>().mockResolvedValue(undefined);
+  const findDuplicates = vi
+    .fn<Api["findDuplicates"]>()
+    .mockRejectedValue(new Error("unexpected find duplicates"));
+  const removeDuplicates = vi
+    .fn<Api["removeDuplicates"]>()
+    .mockRejectedValue(new Error("unexpected remove duplicates"));
   const onProgress = vi.fn<Api["onProgress"]>((handler) => {
     progressHandler = handler;
     return Promise.resolve(unlistenProgress);
@@ -132,6 +138,9 @@ function makeFakeApi(): FakeApiHarness {
     toolHandler = handler;
     return Promise.resolve(unlistenToolProgress);
   });
+  const onDuplicatesProgress = vi.fn<Api["onDuplicatesProgress"]>(() =>
+    Promise.resolve(vi.fn<UnlistenFn>()),
+  );
   const onCloseAsked = vi.fn<Api["onCloseAsked"]>(() =>
     Promise.resolve(vi.fn<UnlistenFn>()),
   );
@@ -147,8 +156,11 @@ function makeFakeApi(): FakeApiHarness {
     checkFolder,
     openBackupFolder,
     stopAndClose,
+    findDuplicates,
+    removeDuplicates,
     onProgress,
     onToolProgress,
+    onDuplicatesProgress,
     onCloseAsked,
   };
 
