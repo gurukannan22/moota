@@ -1547,6 +1547,24 @@ mod tests {
             Some(42)
         ));
 
+        // The phone has one more installer than the saved copy: an app is only whole with all of them.
+        let mut one_more = expected.clone();
+        one_more.push(("split_hdpi.apk".to_string(), 7));
+        assert!(!is_already_saved(
+            &app_dir,
+            "com.example.app",
+            &one_more,
+            Some(42)
+        ));
+
+        // The saved copy belongs to another app.
+        assert!(!is_already_saved(
+            &app_dir,
+            "com.example.other",
+            &expected,
+            Some(42)
+        ));
+
         // Missing file on disk.
         fs::remove_file(app_dir.join("split_en.apk")).unwrap();
         assert!(!is_already_saved(
@@ -1920,6 +1938,34 @@ mod tests {
         let server = Server::new(addr).with_command_quiet_limit(Duration::from_secs(2));
         let outcome = lookup_paths(&server, "FAKE", "com.example.one").unwrap();
         assert!(matches!(outcome, PathLookup::Refused(reason) if reason == PATH_REFUSED));
+    }
+
+    fn lookup_with(stdout: &'static [u8], stderr: &'static [u8], status: u8) -> PathLookup {
+        let (addr, _h) = start_mock_adb(Arc::new(move |_| MockReply::Shell {
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+            status,
+            send_exit: true,
+        }));
+        let server = Server::new(addr).with_command_quiet_limit(Duration::from_secs(2));
+        lookup_paths(&server, "FAKE", "com.example.one").unwrap()
+    }
+
+    #[test]
+    fn lookup_paths_refuses_a_list_that_came_with_an_error() {
+        // The list may have ended early, so the paths in it cannot be trusted to be all of them.
+        let outcome = lookup_with(
+            b"package:/data/app/one/base.apk\n",
+            b"java.lang.SecurityException\n",
+            0,
+        );
+        assert!(matches!(outcome, PathLookup::Refused(reason) if reason == PATH_REFUSED));
+    }
+
+    #[test]
+    fn lookup_paths_treats_an_unknown_package_as_removed() {
+        let outcome = lookup_with(b"", b"Unknown package: com.example.one\n", 1);
+        assert!(matches!(outcome, PathLookup::Removed));
     }
 
     #[test]
