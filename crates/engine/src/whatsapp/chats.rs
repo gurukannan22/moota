@@ -541,7 +541,10 @@ mod tests {
     #[test]
     fn immutable_uri_opens_wal_database_in_encoded_folder() {
         let dir = tempdir().expect("temp folder");
-        let folder = dir.path().join("a ?#% b");
+        // Windows does not allow a question mark in a folder name.
+        let folder = dir
+            .path()
+            .join(if cfg!(windows) { "a #% b" } else { "a ?#% b" });
         std::fs::create_dir(&folder).expect("folder");
         let path = folder.join("chat.db");
         let writer = Connection::open(&path).expect("writer");
