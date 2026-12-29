@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -126,12 +126,12 @@ pub struct BackupInfo {
 
 /// One finished, checked copy. The catalog holds one of these per line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Entry {
-    phone: String,
-    local: String,
-    size: u64,
-    modified: i64,
-    sha256: String,
+pub(crate) struct Entry {
+    pub(crate) phone: String,
+    pub(crate) local: String,
+    pub(crate) size: u64,
+    pub(crate) modified: i64,
+    pub(crate) sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,6 +710,7 @@ struct Job<'a> {
     serial: &'a str,
     folder: &'a Path,
     known: HashMap<String, Entry>,
+    local_counts: HashMap<String, usize>,
     taken: Taken,
     catalog: File,
     sync: Option<Sync>,
@@ -742,15 +743,16 @@ impl<'a> Job<'a> {
     fn open(server: &'a Server, serial: &'a str, folder: &'a Path) -> Result<Self> {
         let known = read_catalog(&folder.join(CATALOG))?;
         let mut taken = Taken::default();
+        let mut local_counts = HashMap::new();
         for entry in known.values() {
             taken.add(&entry.local);
+            *local_counts.entry(entry.local.clone()).or_insert(0) += 1;
         }
-        let mut catalog = OpenOptions::new()
+        let catalog = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(folder.join(CATALOG))?;
-        // Ends a line that a crash may have cut short, so the next entry starts clean.
-        catalog.write_all(b"\n")?;
         let parts = Parts::open(folder)?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
@@ -761,6 +763,7 @@ impl<'a> Job<'a> {
             serial,
             folder,
             known,
+            local_counts,
             taken,
             catalog,
             sync: None,
@@ -847,8 +850,8 @@ impl<'a> Job<'a> {
         self.known.get(&catalog_key(&file.path)).is_some_and(|e| {
             e.size == file.size
                 && e.modified == file.modified
-                && fs::metadata(self.files_path(&e.local))
-                    .is_ok_and(|m| m.is_file() && m.len() == e.size)
+                && fs::symlink_metadata(self.files_path(&e.local))
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() == e.size)
         })
     }
 
@@ -1028,8 +1031,11 @@ impl<'a> Job<'a> {
         self.server.check_stopped()?;
         let key = catalog_key(&item.file.path);
         let local = match self.known.get(&key) {
-            Some(entry) => entry.local.clone(),
+            Some(entry) if self.local_counts.get(&entry.local).copied().unwrap_or(0) <= 1 => {
+                entry.local.clone()
+            }
             None => self.free_name(&local_path(&item.file.relative)),
+            Some(_) => self.free_name(&local_path(&item.file.relative)),
         };
         let target = self.files_path(&local);
         put_in_place(self.folder, &self.stamp, &local, &item.part, &target)?;
@@ -1041,10 +1047,13 @@ impl<'a> Job<'a> {
             modified: item.file.modified,
             sha256: item.sha256.clone(),
         };
-        let mut line = serde_json::to_vec(&entry)?;
-        line.push(b'\n');
-        self.catalog.write_all(&line)?;
-        self.known.insert(key, entry);
+        append_catalog_entry(&mut self.catalog, &entry)?;
+        if let Some(previous) = self.known.insert(key, entry.clone()) {
+            if let Some(count) = self.local_counts.get_mut(&previous.local) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        *self.local_counts.entry(entry.local).or_insert(0) += 1;
         Ok(())
     }
 
@@ -1164,7 +1173,7 @@ fn batch_len(files: &[&PhoneFile]) -> usize {
     count
 }
 
-fn read_catalog(path: &Path) -> Result<HashMap<String, Entry>> {
+pub(crate) fn read_catalog(path: &Path) -> Result<HashMap<String, Entry>> {
     let mut known = HashMap::new();
     let file = match File::open(path) {
         Ok(file) => file,
@@ -1178,6 +1187,37 @@ fn read_catalog(path: &Path) -> Result<HashMap<String, Entry>> {
         }
     }
     Ok(known)
+}
+
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+pub(crate) fn append_catalog_entry(file: &mut File, entry: &Entry) -> Result<()> {
+    let end = file.seek(SeekFrom::End(0))?;
+    if end > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.seek(SeekFrom::End(0))?;
+    let mut line = serde_json::to_vec(entry)?;
+    line.push(b'\n');
+    file.write_all(&line)?;
+    Ok(())
 }
 
 pub fn human(bytes: u64) -> String {
@@ -2275,5 +2315,123 @@ mod listing_command_tests {
             );
             assert!(out.stdout.is_empty());
         }
+    }
+
+    fn assert_catalog_points_to_checked_bytes(folder: &Path) {
+        for entry in read_catalog(&folder.join(CATALOG)).unwrap().values() {
+            let mut path = folder.join("Files");
+            path.extend(entry.local.split('/'));
+            let bytes = fs::read(path).unwrap();
+            assert_eq!(bytes.len() as u64, entry.size);
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), entry.sha256);
+        }
+    }
+
+    fn back_up_fake(phone: &fake_phone::FakePhone, folder: &Path) -> Report {
+        let server = Server::new(phone.addr());
+        let dev = Phone {
+            serial: phone.serial().into(),
+            model: Some(phone.model().into()),
+        };
+        let current = scan(&server, &dev.serial).unwrap();
+        run(&server, &dev, &current, &Kind::ALL, folder, &mut |_| {}).unwrap()
+    }
+
+    fn merge_fake_duplicates(folder: &Path) {
+        let found = crate::duplicates::find(folder, &|| false, |_, _| {}).unwrap();
+        let group = found.groups.iter().find(|g| g.copies.len() == 2).unwrap();
+        let remove = group.copies.iter().find(|c| c.id != group.keep).unwrap();
+        crate::duplicates::remove(
+            folder,
+            &[crate::duplicates::Choice {
+                group_id: group.id.clone(),
+                keep: group.keep.clone(),
+                remove: vec![remove.id.clone()],
+            }],
+            &|| false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shared_local_changes_copy_new_bytes_without_changing_the_other_path() {
+        let phone = fake_phone::FakePhone::start();
+        let a = b"/storage/emulated/0/DCIM/a.jpg";
+        let b = b"/storage/emulated/0/Pictures/b.jpg";
+        phone.put(a, b"same", 10);
+        phone.put(b, b"same", 10);
+        let folder = tempfile::tempdir().unwrap();
+        back_up_fake(&phone, folder.path());
+        merge_fake_duplicates(folder.path());
+
+        phone.put(b, b"next", 11);
+        back_up_fake(&phone, folder.path());
+        let entries = read_catalog(&folder.path().join(CATALOG)).unwrap();
+        let a_entry = entries.get(&catalog_key(a)).unwrap();
+        let b_entry = entries.get(&catalog_key(b)).unwrap();
+        let mut a_path = folder.path().join("Files");
+        a_path.extend(a_entry.local.split('/'));
+        let mut b_path = folder.path().join("Files");
+        b_path.extend(b_entry.local.split('/'));
+        assert_eq!(fs::read(a_path).unwrap(), b"same");
+        assert_eq!(fs::read(b_path).unwrap(), b"next");
+
+        phone.put(b, b"last", 12);
+        back_up_fake(&phone, folder.path());
+        assert_catalog_points_to_checked_bytes(folder.path());
+    }
+
+    #[test]
+    fn original_shared_path_can_change_without_changing_the_duplicate_path() {
+        let phone = fake_phone::FakePhone::start();
+        let a = b"/storage/emulated/0/DCIM/a.jpg";
+        let b = b"/storage/emulated/0/Pictures/b.jpg";
+        phone.put(a, b"same", 10);
+        phone.put(b, b"same", 10);
+        let folder = tempfile::tempdir().unwrap();
+        back_up_fake(&phone, folder.path());
+        merge_fake_duplicates(folder.path());
+        phone.put(a, b"edit", 11);
+        back_up_fake(&phone, folder.path());
+        let entries = read_catalog(&folder.path().join(CATALOG)).unwrap();
+        let original = entries.get(&catalog_key(a)).unwrap();
+        let duplicate = entries.get(&catalog_key(b)).unwrap();
+        let mut original_path = folder.path().join("Files");
+        original_path.extend(original.local.split('/'));
+        let mut duplicate_path = folder.path().join("Files");
+        duplicate_path.extend(duplicate.local.split('/'));
+        assert_eq!(fs::read(original_path).unwrap(), b"edit");
+        assert_eq!(fs::read(duplicate_path).unwrap(), b"same");
+        assert_catalog_points_to_checked_bytes(folder.path());
+    }
+
+    #[test]
+    fn both_shared_paths_changing_and_deleted_shared_copy_are_recopied_safely() {
+        let phone = fake_phone::FakePhone::start();
+        let a = b"/storage/emulated/0/DCIM/a.jpg";
+        let b = b"/storage/emulated/0/Pictures/b.jpg";
+        phone.put(a, b"same", 10);
+        phone.put(b, b"same", 10);
+        let folder = tempfile::tempdir().unwrap();
+        back_up_fake(&phone, folder.path());
+        merge_fake_duplicates(folder.path());
+        phone.put(a, b"one!", 11);
+        phone.put(b, b"two!", 11);
+        back_up_fake(&phone, folder.path());
+        assert_catalog_points_to_checked_bytes(folder.path());
+
+        phone.put(a, b"same", 12);
+        phone.put(b, b"same", 12);
+        back_up_fake(&phone, folder.path());
+        merge_fake_duplicates(folder.path());
+        let shared = read_catalog(&folder.path().join(CATALOG)).unwrap()[&catalog_key(a)]
+            .local
+            .clone();
+        let mut shared_path = folder.path().join("Files");
+        shared_path.extend(shared.split('/'));
+        fs::remove_file(shared_path).unwrap();
+        let report = back_up_fake(&phone, folder.path());
+        assert_eq!(report.copied, 2);
+        assert_catalog_points_to_checked_bytes(folder.path());
     }
 }
