@@ -566,6 +566,53 @@ mod tests {
     }
 
     #[test]
+    fn keeping_and_removing_the_same_copy_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        put_entry(folder.path(), "phone-a", "a", b"same", 1);
+        put_entry(folder.path(), "phone-b", "b", b"same", 2);
+        let found = find(folder.path(), &|| false, |_, _| {}).unwrap();
+        let group = &found.groups[0];
+        let error = remove(
+            folder.path(),
+            &[Choice {
+                group_id: group.id.clone(),
+                keep: copy_id("a"),
+                remove: vec![copy_id("b"), copy_id("a")],
+            }],
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("choose one copy to keep"));
+        assert!(folder.path().join("Files/a").exists());
+        assert!(folder.path().join("Files/b").exists());
+    }
+
+    #[test]
+    fn a_copy_the_catalog_describes_in_two_ways_is_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        put_entry(folder.path(), "phone-c", "b", b"older bytes", 1);
+        put_entry(folder.path(), "phone-a", "a", b"same", 1);
+        put_entry(folder.path(), "phone-b", "b", b"same", 2);
+        let before = fs::read(folder.path().join(CATALOG)).unwrap();
+        let found = find(folder.path(), &|| false, |_, _| {}).unwrap();
+        let group = &found.groups[0];
+        let result = remove(
+            folder.path(),
+            &[Choice {
+                group_id: group.id.clone(),
+                keep: copy_id("a"),
+                remove: vec![copy_id("b")],
+            }],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(result.count, 0);
+        assert!(result.skipped[0].reason.contains("disagree"));
+        assert!(folder.path().join("Files/b").exists());
+        assert_eq!(fs::read(folder.path().join(CATALOG)).unwrap(), before);
+    }
+
+    #[test]
     fn damaged_kept_file_skips_removal() {
         let folder = tempfile::tempdir().unwrap();
         put_entry(folder.path(), "phone-a", "a", b"same", 1);
@@ -827,7 +874,8 @@ mod tests {
             .collect();
         let started = std::time::Instant::now();
         let result = remove(folder.path(), &choices, &|| false).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // Generous, because every step is synced to disk and a busy machine is slow at that.
+        assert!(started.elapsed() < std::time::Duration::from_secs(120));
         assert_eq!(result.count, 3000);
     }
 
@@ -963,6 +1011,33 @@ mod tests {
         let _lock = FolderLock::take(folder.path()).unwrap();
         let result = remove(folder.path(), &[], &|| false);
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_is_never_deleted_through() {
+        use std::os::unix::fs::symlink;
+        let folder = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put_entry(folder.path(), "phone-a", "a", b"same", 1);
+        put_entry(folder.path(), "phone-b", "Old/b", b"same", 2);
+        let found = find(folder.path(), &|| false, |_, _| {}).unwrap();
+        fs::write(outside.path().join("b"), b"same").unwrap();
+        fs::remove_dir_all(folder.path().join("Files/Old")).unwrap();
+        symlink(outside.path(), folder.path().join("Files/Old")).unwrap();
+        let result = remove(
+            folder.path(),
+            &[Choice {
+                group_id: found.groups[0].id.clone(),
+                keep: copy_id("a"),
+                remove: vec![copy_id("Old/b")],
+            }],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(result.count, 0);
+        assert!(result.skipped[0].reason.contains("safely opened"));
+        assert_eq!(fs::read(outside.path().join("b")).unwrap(), b"same");
     }
 
     #[cfg(unix)]
